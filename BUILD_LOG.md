@@ -75,4 +75,8 @@ markdown
 - Nothing yet shows that WI-06's p95 under 5 s for flooded users is reachable. The spec's simulations cover one lane per user, not falls under a flood with the cap at 50.
 - The database name and user (`postgres`/`postgres`) in the Done-when commands assume the Postgres image defaults. WI-01 may change them.
 
+**Follow-up decisions (user, commit "WI-00: tighten checks"):**
+- WI-04's ordering check is now strict. It compares each later-seq delivery's first `claimed` time with the finish time of every delivery of the earlier seq in the same lane, and expects 0 rows. This closes the `sent_at` gap above.
+- WI-06 keeps the 5 s target for both groups. A fall to a flooded user goes into its own high lane, so the flood only costs a slot wait (about 40 ms at cap 50). If the run misses, record the measured numbers in RESULTS.md and BUILD_LOG.md and stop. The target doesn't change.
+
 **Me:**

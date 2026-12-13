@@ -24,3 +24,7 @@ npm run priority                     # verify/ priority script → high-priority
                                      #   high-priority p95 < 5 s for falls to flooded users
                                      #   normal-event p95 printed next to them; overtake count printed
 ```
+
+The 5 s target holds for both groups: a fall to a flooded user goes into its own high lane, so the flood
+only costs a slot wait (about 40 ms at cap 50). If the run misses 5 s, record the measured numbers in
+RESULTS.md and BUILD_LOG.md and stop. Don't change the target.

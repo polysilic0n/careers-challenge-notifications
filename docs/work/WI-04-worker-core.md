@@ -26,15 +26,21 @@ make smoke     # → scorecard duplicate_pairs 0
 # after the queue drains:
 docker compose exec -T postgres psql -U postgres -tAc \
   "SELECT count(*) FROM deliveries WHERE status IN ('queued','in_flight','retry_wait')"     # → 0
-# ordering per lane (user + priority): no later-seq delivery sent before every delivery of an
-# earlier seq had finished. Finish time = first finishing event_log row of that delivery.
+# ordering per lane (user + priority), strict: no later-seq delivery was first claimed before every
+# delivery of an earlier seq in the same lane had finished. Finish time = first finishing event_log row;
+# claim time = first `claimed` event_log row (written by the claim statement itself, I16).
 docker compose exec -T postgres psql -U postgres -c "
 WITH fin AS (
   SELECT delivery_id, min(at) AS finished_at FROM event_log
-  WHERE kind IN ('sent','confirmed','token_expired','cancelled','dead') GROUP BY delivery_id)
-SELECT a.user_id, a.priority, a.seq AS earlier_seq, b.seq AS later_seq, b.id AS later_delivery
+  WHERE kind IN ('sent','confirmed','token_expired','cancelled','dead') GROUP BY delivery_id),
+clm AS (
+  SELECT delivery_id, min(at) AS first_claimed FROM event_log
+  WHERE kind = 'claimed' GROUP BY delivery_id)
+SELECT a.user_id, a.priority, a.seq AS earlier_seq, a.id AS earlier_delivery,
+       b.seq AS later_seq, b.id AS later_delivery
 FROM deliveries a
 JOIN deliveries b ON b.user_id = a.user_id AND b.priority = a.priority AND b.seq > a.seq
+JOIN clm c ON c.delivery_id = b.id
 LEFT JOIN fin f ON f.delivery_id = a.id
-WHERE b.sent_at IS NOT NULL AND (f.finished_at IS NULL OR b.sent_at < f.finished_at);"     # → 0 rows
+WHERE f.finished_at IS NULL OR c.first_claimed < f.finished_at;"                       # → 0 rows
 ```
