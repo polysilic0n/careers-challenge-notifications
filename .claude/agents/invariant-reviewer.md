@@ -28,7 +28,7 @@ Each has an ID. Cite IDs in your report.
 - **I9 · No transaction across a gateway call.** Nothing holds `BEGIN`, a row lock or a pooled client while awaiting the gateway.
 - **I10 · Guarded outcome writes.** A failure write matches `id`, `attempts` and `status = 'in_flight'`. A 202 closes the row if it is still `in_flight` or `retry_wait`. Zero rows matched means log and stop, nothing else.
 - **I11 · Timing order.** Connect timeout 2 s; the 5 s gateway timeout starts once the request is written; the 8 s lease outlasts connect + 4 s decision + 0.2 s callback; after a timeout, wait at least 1 s before retrying. Any changed constant must keep this order.
-- **I18 · Connection gate.** At most 4 connections are opening at once per worker; the gateway's listen backlog is 5.
+- **I18 · Connection gate.** At most 4 connections are opening at once per worker. The gateway's request_queue_size is 5 on older Pythons and 128 on Python 3.15; Teton's README only requires 3.10+, so we can't assume which one the grader runs. The gate stays as a cheap guard; the connect-time metric shows whether it ever matters.
 - **I12 · Retry classes.** Only 410 and other 4xx stop retries. 429 waits `Retry-After` for that one delivery. 5xx, timeouts and connection errors back off with jitter and are never dropped.
 - **I13 · 410 scope.** A 410 invalidates that token only (skipped if it was re-registered after the attempt started), ends that delivery as `expired`, cancels that token's other open rows, and leaves the user's other devices untouched.
 - **I14 · Callbacks are idempotent.** The callback confirms rows in `in_flight`, `retry_wait` or `sent`, always returns 200, and is safe to receive twice.

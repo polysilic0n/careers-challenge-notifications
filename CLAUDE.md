@@ -43,7 +43,8 @@ Full text, red flags and the review procedure: `.claude/agents/invariant-reviewe
 - I16 Every status change writes its `event_log` row in the same transaction.
 - I17 Never edit existing files in `mock_gateway/`, `eval/` or `load_harness/` (except the documented
       JSONL patch to `load_harness/submit.py`). New files beside them are fine.
-- I18 At most 4 gateway connections opening at once per worker.
+- I18 At most 4 gateway connections opening at once per worker: a cheap guard, since request_queue_size is 5
+      on older Pythons and 128 on 3.15 and the README allows any 3.10+; the connect-time metric shows if it matters.
 
 ## How we work
 - One work item at a time, from `docs/work/`. Plan first and wait for approval before writing code.
