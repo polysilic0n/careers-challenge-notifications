@@ -12,3 +12,6 @@ build/
 *.log
 .env
 .env.local
+
+# Private design spec
+docs/spec.md
