@@ -1,6 +1,6 @@
 ---
 name: invariant-reviewer
-description: Reviews a diff of the notification service against its delivery invariants (no 2xx before commit, no duplicate per event and device, per-device order, crash safety, guarded state writes). Use proactively after any change to ingest, devices, claim, worker, callback, sweeper or schema code, and before committing such a change.
+description: Reviews a diff of the notification service against its delivery invariants (no 2xx before commit, no duplicate per event and device, per-lane order (user + priority), crash safety, guarded state writes). Use proactively after any change to ingest, devices, claim, worker, callback, sweeper or schema code, and before committing such a change.
 tools: Read, Grep, Glob, Bash
 model: inherit
 color: orange
