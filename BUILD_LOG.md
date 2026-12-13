@@ -48,3 +48,31 @@ markdown
 - Asked to add `make service` / `kill-service` / `restart-service` to WI-01's scope, but `docs/work/` is empty and WI-01 doesn't exist yet. Not done.
 
 **Me:**
+
+## WI-00: Work items · 2026-12-13 · commit "WI-00: work items"
+
+**Built:** `docs/work/WI-01` to `WI-10`, one file per work item, each with Goal, Scope, Out of scope, Invariants touched and a "Done when" command with its expected result. All behaviour comes from `docs/spec.md`.
+
+**Decisions:**
+- WI-09: duplicates ≤ `ambiguous_resend`, not equal. Spec line 203 says the count bounds the duplicates, and a lease can expire with no 202 at all.
+- Priority lanes go in WI-02 and WI-04, not WI-06. The spec's ready rule (ingest step 6, "same priority") and the claim's `ORDER BY priority DESC` are already per priority. WI-06 adds high-priority-first at the connection gate, a configurable cap (`MAX_IN_FLIGHT`) and the priority scenario.
+- WI-04 and WI-05 check with SQL, because the verifier only arrives in WI-07. WI-04's ordering check is per lane (user + priority): no later-seq delivery may be sent before every delivery of an earlier seq has finished. Finish times come from the first finishing `event_log` row (`sent`, `confirmed`, `token_expired`, `cancelled`, `dead`).
+- WI-06's target is a number: high-priority p95 under 5 s for falls to other users and to flooded users, at default gateway settings with the cap at 50, with the normal-event p95 next to it.
+- The `NOTIFY deliveries_ready` notifier goes in WI-04 with the `LISTEN` side, not in WI-02. Ingest works without it, and the spec keeps it outside the ingest transaction.
+- Kill and restart: `docker compose kill -s SIGKILL api worker` and `docker compose up -d api worker`.
+
+**Rejected:**
+- A lone WI-01 (the user's call). Writing all ten at once keeps the scopes from overlapping.
+- WI-04's first ordering check, per device. Lanes are per user and priority, so a per-device check misses a device that gets B while another device of the same user is still on A. Corrected by the user.
+- "Far below the normal-event p95" as WI-06's target: not checkable. Replaced with the 5 s number (user).
+
+**Reviewer:** Not run. The change is docs only.
+
+**Measured:** Nothing yet.
+
+**Unsure / follow-up:**
+- WI-04's ordering check compares `sent_at`, which is written when the outcome is recorded. A later seq *claimed* too early but recorded late would slip through. A stricter check would compare the later delivery's first `claimed` row.
+- Nothing yet shows that WI-06's p95 under 5 s for flooded users is reachable. The spec's simulations cover one lane per user, not falls under a flood with the cap at 50.
+- The database name and user (`postgres`/`postgres`) in the Done-when commands assume the Postgres image defaults. WI-01 may change them.
+
+**Me:**
