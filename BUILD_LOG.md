@@ -242,3 +242,62 @@ markdown
 - The ETIMEDOUT diagnosis rests on the 250 ms latencies, the two resolved addresses and the mutation test. I didn't capture why the IPv4 connect through Docker Desktop sometimes takes over 250 ms when the successful connects average 2 ms.
 
 **Me:**
+
+## WI-05: Crash safety · 2026-12-13 · uncommitted (on d4bbcf9)
+
+**Built:** Every worker now runs a sweeper once a second, the API takes the gateway's callbacks, and workers survive Postgres going away.
+- `core/sweeper.ts` + `worker/sweep.ts`:
+  - Lease recovery: `in_flight` rows whose lease ran out → `retry_wait`, with `lease_recovered` and `ambiguous_resend` written in the same statement.
+  - Lane repair, logged `lane_repaired`.
+  - A runner that never overlaps two sweeps and backs off on errors.
+- `core/callbacks.ts` + `POST /callbacks/gateway`: the spec's UPDATE, run under the lane lock. Confirming an `in_flight` or `retry_wait` row promotes the lane; confirming a `sent` row doesn't. The route always answers 200.
+- A 202 now also closes `retry_wait` rows.
+- `core/backoff.ts`: 100 ms doubling to a 5 s cap, used by the claim loop, the sweeper and worker start-up.
+- The claim statement locks its rows in a CTE too (your request after the first review), with the matching change to the spec's Claim SQL.
+- Tests: `npm test` 62 unit tests, no database or gateway. `npm run test:integration` 42, 15 of them new in `crash.test.ts`.
+
+**Decisions:**
+- **Lease recovery takes no lane lock and promotes nothing.** It moves a row from open to open, and the row keeps `ready`, so it stays its lane's head. It takes only row locks with SKIP LOCKED, so it can't form a lock cycle with `recordOutcome` (lane lock, then row) or with another worker's sweep. It sets `next_attempt_at = now()`: the 8 s lease already covers the latest callback.
+- **Recovery locks its rows in a CTE, not in `WHERE id IN (SELECT … LIMIT … FOR UPDATE SKIP LOCKED)`.** My first version used that form. Postgres put the subquery on the inner side of a nested-loop semi join and ran it again for each outer row, so a sweep with limit 1 recovered 2 rows. The extension-race integration test caught it. The claim had the same shape. With the default plan it held its limit (1, 5 and 50 on 200 queued rows). Trying every combination of ten planner switches found one (hash joins, Materialize, sort and hash aggregation off) where the old claim form took **200 rows for limit 5**. At your request the claim now uses the same CTE form. A new integration test runs the claim and the sweep on a pool with those switches off, and the claim test fails when the old form is put back (mutation check). The spec's Claim SQL changed to match, citing that test.
+- **Lane repair** reads its candidates without a lock, then repairs each lane in its own transaction under `lockLane`. There `promoteLane` checks again with a fresh snapshot, so a lane that a concurrent finish just promoted is left alone.
+- **The callback looks up the row's `user_id` first**, then: lane lock, `SELECT … FOR UPDATE` to pin the previous status, the spec's UPDATE (plus `lease_until = NULL`), and a `confirmed` row whose detail includes `previous_status`. Reading the owner before the lock is safe because a delivery's user never changes.
+- **`confirmed_at = to_timestamp(delivered_at)`.** The gateway sends epoch seconds (`server.py:187`). A missing or unreadable value falls back to `now()`.
+- **The callback route reads its body as text and parses it itself**, so bad JSON, a missing field, a database error and an oversized body (route-level error handler) all get 200. The gateway sends each callback once and ignores the answer (`server.py:79-94`).
+- **The `sent` event_log row now records `previous_status`**, so the timeline shows a 202 that closed a row the sweeper had already requeued.
+- **Back-off on a failed claim:** kicks are ignored until the back-off timer claims again. Before this, a database outage logged a warning on every 100 ms tick.
+- **The worker retries `ping` at start** instead of exiting. Compose has no restart policy, so before this a worker that started while Postgres was down stayed dead.
+- **Deviation from the spec's test list:** "the sweeper's ambiguity check with a fake clock" isn't possible as a unit test. The check is `lease_until < now()` on Postgres's clock. The integration tests set `lease_until` in the past instead. The unit tests cover the runner with short intervals.
+
+**Rejected:**
+- Writing only `ambiguous_resend` and not `lease_recovered`, or only for some recoveries. The work item and the spec ("logs every lease recovery as ambiguous_resend") ask for both on every recovery. The measurement below shows what that costs.
+- Answering 5xx to a callback the database couldn't take. The gateway never retries a callback, so it would only make noise. A lost confirm costs at most one resend, and that resend is counted.
+- A route-wide `express.json()` with an error handler. Reading the body as text keeps malformed bodies away from the global 4xx handler.
+- Fixing the gate churn below in this item. It is a gate and capacity question, owned by WI-06 (gate, `MAX_IN_FLIGHT`), and the frozen spec decides it, not me.
+
+**Reviewer:** PASS. No BROKEN or at-risk items. It traced I7, I10, I14, I15 and I16 through every new path and checked the lock order (lane lock, then rows, for callback, outcome and repair; rows only, with SKIP LOCKED, for sweep and claim). It also checked the case where a late 202 closes a row another worker already claimed again: no duplicate beyond the one the sweeper already counted. It ran only the unit tests and listed two points that depend on Postgres: the `FOR UPDATE` sub-select in the 202 write, and the sweeper's LIMIT. The integration tests cover both, and the LIMIT one is the bug described above, found before the review.
+
+**Reviewer, second pass (claim change only):** PASS. Predicate, order, lease, `attempts`, the `claimed` row and the returned columns are unchanged; only how the rows are locked changed. Optional suggestion: write `WITH due AS MATERIALIZED`. Postgres never folds a locking CTE into the outer query, so it would only make that explicit in the SQL. Not taken.
+
+**Measured:** the Done-when run plus two controls, all in RESULTS.md.
+- **Kill run** (baseline, SIGKILL on the worker at 15 s, restart 1 s later): **`0|0`**. Gateway: 0 pairs with two 202s; ordering violations 0; lane_repaired 0.
+  - 125 rows went from `in_flight` to `confirmed` through callbacks, all within 9 s of the kill. Those are sends the dead worker never recorded.
+  - Only 16 rows were recovered in that window. Those were resent as real ambiguous resends, and none turned into a duplicate.
+- **What the `0|0` hides: gate churn.** From about 30 s after the restart, and again in the no-kill control, for roughly 25 s:
+  - Gateway connects timed out in sets of exactly 4, one set every ~3 s: all 4 gate slots were stuck in a 2 s connect at once, while every connect that succeeded took 1–2 ms.
+  - The worker kept claiming, because sends waiting at the gate count toward the 1,500 cap. Gate waits reached 8.6–10.6 s, past the 8 s lease.
+  - The sweeper took those rows back and the worker claimed them again: 655 recoveries of 283 rows and 652 `send_dropped (lease_lost)`. Each of those writes an `ambiguous_resend` row, although none of them ever reached the gateway.
+- **Controls, baseline with no kill:**
+  - WI-04 code: 132 connect timeouts, normal p95 48.2 s, high p95 16.3 s, 2 `send_dropped`.
+  - WI-05 code: 129 connect timeouts, normal p95 49.1 s, high p95 33.3 s, 692 `send_dropped`.
+  - So the connect stalls and the ~48 s normal p95 at baseline were already there in WI-04, which was only ever measured on smoke. WI-05 roughly doubled high p95, on one run each. Under WI-04 such a row extended its lapsed lease and went out late; now the sweeper takes it back first.
+- Tests: 62/62 unit, 40/40 integration. The sweeper LIMIT bug failed the integration test before the fix.
+
+**Unsure / follow-up:**
+- **Gate churn (main open item).** Options, for WI-06 or a spec change: stop claiming while the gate's queue is longer than what it can open within the lease; or count the lease from when the gate grants the slot rather than from the claim. Either changes the frozen spec's "Worker loop" or lease wording, so it needs a measurement behind it and your decision.
+- **`ambiguous_resend` is inflated by sends dropped before they connected.** At this rate WI-09's "duplicates ≤ ambiguous_resend" still holds, but only loosely. `send_dropped` is logged to stdout only, not to event_log, so the timeline can't tell such a recovery from a real one.
+- **Why connects stall in sets of 4 is not diagnosed.** It could be the gateway's accept loop, Docker Desktop's port forwarding, or connections left behind by drops (31 s hangs). The stalls happen without a kill too, and only at baseline load, not at smoke.
+- `EXPLAIN ANALYZE` of the claim with 10,000 queued rows is still open from WI-04.
+- The API still exits if Postgres is down when it starts (migrations). Out of scope here; WI-09's Postgres kill restarts only Postgres.
+- The kill run and both controls were measured before the claim moved to the CTE form, and I didn't re-run them. The integration tests pass on the new form, but I have no load measurement of it.
+
+**Me:**
