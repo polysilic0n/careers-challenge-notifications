@@ -147,3 +147,39 @@ markdown
 - No ingest latency measured yet. WI-08's metrics will show it.
 
 **Me:**
+
+## WI-03: Devices · 2026-12-13 · 9a64dd6
+
+**Built:** `POST /devices` (validate, upsert, 201/200/409/400/503) and `DELETE /devices/{token}` (404/200/503) in `core/devices.ts`. DELETE runs one transaction: it takes the owner's lane lock, sets `invalidated_at`, and cancels the token's open rows with a `cancelled` `event_log` row each in a single CTE, then promotes each affected lane. `core/lanes.ts` holds `lockLane` and `promoteLane` for WI-04 to reuse. `core/db.ts` gains `withTx`. Auto tokens are now `auto:<user_id>:<n>`, and ingest fans out only to the stand-ins its own insert created. Spec step 5 and the "Devices" paragraph are updated.
+
+**Decisions:**
+- Auto token `auto:<user_id>:<n>`, count still `1 + sha256(user)[0] % 3`. `n` is one digit, so everything before the last `:` is the user id, and two users can never share a token (the unit test includes ids containing `:`). This fixes the WI-02 reviewer's collision finding (3).
+- Ingest fans out to `RETURNING token` of the stand-in insert, not to `autoTokens()`. A stand-in someone already registered via `POST /devices` belongs to that user. Test: "an auto token someone else already registered is not fanned out to".
+- A token never changes owner, even after invalidation: another user's token gets 409. So a token's open rows always belong to its owner, DELETE needs one lane lock and no retry, and a user who once had a device keeps a row, so ingest never auto-provisions them (I5).
+- DELETE takes the lane lock *before* invalidating. Ingest waits on the same lock and reads devices only after DELETE commits, so it can't fan out to the deleted token. Test: 20 rounds of concurrent DELETE + notify.
+- The lane lock is an upsert (`INSERT … next_seq = 1 ON CONFLICT DO UPDATE SET next_seq = next_seq`), so it also works for a user with no events yet. A row created with `next_seq = 1` still gives ingest `seq = 1`. Test: "DELETE for a user with no events yet…".
+- `promoteLane` is state-based: if no open row in the lane is ready, mark the lowest-`seq` open event ready. It does nothing while the head has an open row, so every finishing path can call it unconditionally.
+- DELETE also cancels `in_flight` rows. A late worker outcome can't reopen them: the failure write needs `status = 'in_flight'`, and a 202 closes only `in_flight` or `retry_wait` rows (I10, I15).
+- `invalidated_at = COALESCE(invalidated_at, now())`: a repeated DELETE is a 200 that keeps the first timestamp. Unknown token is 404.
+- `POST /devices` takes no lane lock. It changes no delivery, and fan-out is a snapshot.
+- Logs for DELETE are written after COMMIT, so no log line describes a rolled-back cancel.
+- `ingest()` now uses `withTx` instead of its own inline BEGIN/COMMIT/ROLLBACK code (the user asked whether to consolidate; I recommended it). WI-04 and WI-05 add more transactional paths, and the I1 commit-or-rollback logic should live in one place. No behavior change: the I1 failing-COMMIT test passes unchanged.
+- Test split: `npm test` stays database-free (route mapping and validation with injected deps, token format). The DELETE/cancel/promote checks the "Done when" lists run in `npm run test:integration`. The work item's comment put them under `npm test`; the user asked to keep that suite unit-only.
+
+**Rejected:**
+- Letting an invalidated token move to a new owner. I added this after the plan was approved, so "DELETE, then POST for another user" would work. The reviewer marked it BROKEN (I5): the old owner can lose every device row, and ingest then auto-provisions a real user whose devices expired. Reverted to the approved 409 and wrote a test for the scenario. An app moving a token between accounts now gets 409; there is no way to transfer one.
+- Moving a live token to a new owner on POST: the old owner's open rows would go to the new owner's phone, or need two lane locks to cancel.
+- Promotion keyed to "the delivery that just finished" (the spec's wording): the state-based check is equivalent under the lock and needs no knowledge of which row finished.
+- An `event_log` row for promotion: `ready` is not a status, and the spec's timeline kinds have none. It goes to the JSON log as `lane_promoted`.
+
+**Reviewer:** First pass BLOCK. BROKEN I5: the owner transfer of invalidated tokens described under Rejected, which let ingest auto-provision a user who once had a device. Fix: back to "a token never changes owner", the spec paragraph updated, and a test for the reviewer's scenario. Second pass PASS: no BROKEN or AT RISK items. The reviewer can't start Postgres, so it read the integration tests but didn't run them. Third pass, on the `withTx` change to ingest: PASS. It compared the removed inline code with `withTx` path by path and found the same statements, order and client release.
+
+**Measured:** `npm test` → 18/18 pass. `npm run test:integration` (Postgres 17 on 5433) → 16/16 pass, 10 of them device tests. Same numbers after the `withTx` change. Mutation check: with the `promoteLane` call disabled, the two promotion tests fail (13/15 pass), then pass again once restored. No scenario run: the running `api` container is the pre-WI-03 image, and the harness never calls `/devices`.
+
+**Unsure / follow-up:**
+- WI-04's 410 path must take the lane lock, invalidate, cancel the token's other open rows with `event_log`, and promote in one transaction, reusing `lockLane`/`promoteLane`. It must also skip all of that if `registered_at` is later than the attempt's start (I13).
+- A user deleting every device keeps their device rows (invalidated), so they get `no_devices`, never stand-ins. That is correct per spec but means an auto-provisioned harness user whose tokens all expire stays silent for the rest of the run.
+- `registered_at = now()` is the transaction start. I13 compares it with the worker's attempt start, so the two clocks (Postgres vs worker) must be compared on one side; settle that in WI-04.
+- The lane-lock upsert writes a new `user_lanes` row version on every DELETE. Negligible at this scale.
+
+**Me:**
