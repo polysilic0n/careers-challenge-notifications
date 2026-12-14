@@ -144,11 +144,7 @@ Workers claim deliveries with `FOR UPDATE SKIP LOCKED`, and a delivery is claima
 **Claim.** One statement per cycle, claiming up to 50 rows in priority order and starting a lease:
 
 ```sql
-UPDATE deliveries
-SET status = 'in_flight',
-    lease_until = now() + interval '8 seconds',
-    attempts = attempts + 1
-WHERE id IN (
+WITH due AS (
   SELECT d.id FROM deliveries d
   WHERE d.ready                             -- its event heads its lane
     AND d.status IN ('queued', 'retry_wait')
@@ -156,10 +152,16 @@ WHERE id IN (
   ORDER BY d.priority DESC, d.next_attempt_at
   LIMIT 50
   FOR UPDATE SKIP LOCKED)
-RETURNING *;
+UPDATE deliveries
+SET status = 'in_flight',
+    lease_until = now() + interval '8 seconds',
+    attempts = deliveries.attempts + 1
+FROM due
+WHERE deliveries.id = due.id
+RETURNING deliveries.*;
 ```
 
-The row lock lasts only for the statement, so two workers never claim the same row. The lease is the lasting ownership: it covers the gateway call and runs out if the worker dies. Run `EXPLAIN ANALYZE` with 10,000 queued rows before trusting the plan.
+The rows are locked in their own CTE, which Postgres runs once. Written as `WHERE id IN (SELECT … LIMIT 50 FOR UPDATE SKIP LOCKED)`, a plan that puts the subquery on the inner side of a nested loop runs it again for each outer row and claims past the limit (200 rows for limit 5 in `test-integration/crash.test.ts`). The sweeper locks its rows the same way. The row lock lasts only for the statement, so two workers never claim the same row. The lease is the lasting ownership: it covers the gateway call and runs out if the worker dies. Run `EXPLAIN ANALYZE` with 10,000 queued rows before trusting the plan.
 
 **Worker loop.** One Node process keeps up to 1,500 sends in flight; a send is an async task, not a thread.
 

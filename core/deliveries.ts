@@ -21,26 +21,31 @@ export interface ClaimedDelivery {
 export const CLAIM_BATCH = 50;
 
 /**
- * The spec's claim statement ("Delivery flow", Claim), unchanged inside a CTE, plus one `claimed`
- * event_log row per claimed row in the same statement (I16). Only ready rows (lane heads) are taken,
- * high priority first (I6, I8). The row locks last only for this statement; the 8 s lease is the ownership.
+ * The spec's claim statement ("Delivery flow", Claim), plus one `claimed` event_log row per claimed row in
+ * the same statement (I16). Only ready rows (lane heads) are taken, high priority first (I6, I8). The row
+ * locks last only for this statement; the 8 s lease is the ownership.
+ * The rows are locked in their own CTE, which Postgres runs once. In the `WHERE id IN (… LIMIT … FOR UPDATE
+ * SKIP LOCKED)` form, a plan that puts the subquery on the inner side of a nested loop re-runs it per outer
+ * row and claims past the limit: 200 rows for limit 5 (test-integration/crash.test.ts, "never exceeds").
  */
 export async function claim(pool: pg.Pool, limit: number, workerId: string): Promise<ClaimedDelivery[]> {
   const res = await pool.query<ClaimedDelivery>(
-    `WITH c AS (
+    `WITH due AS (
+       SELECT d.id FROM deliveries d
+       WHERE d.ready
+         AND d.status IN ('queued', 'retry_wait')
+         AND d.next_attempt_at <= now()
+       ORDER BY d.priority DESC, d.next_attempt_at
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED
+     ), c AS (
        UPDATE deliveries
        SET status = 'in_flight',
            lease_until = now() + interval '8 seconds',
-           attempts = attempts + 1
-       WHERE id IN (
-         SELECT d.id FROM deliveries d
-         WHERE d.ready
-           AND d.status IN ('queued', 'retry_wait')
-           AND d.next_attempt_at <= now()
-         ORDER BY d.priority DESC, d.next_attempt_at
-         LIMIT $1
-         FOR UPDATE SKIP LOCKED)
-       RETURNING *
+           attempts = deliveries.attempts + 1
+       FROM due
+       WHERE deliveries.id = due.id
+       RETURNING deliveries.*
      ), logged AS (
        INSERT INTO event_log (event_id, delivery_id, kind, detail)
        SELECT event_id, id, 'claimed',
@@ -141,9 +146,10 @@ export async function recordOutcome(
 
 /**
  * The status write and its event_log row in one statement. A failure write matches id, attempts and
- * in_flight (I10); a 202 matches id and in_flight only, because a 202 is a fact, not a claim.
- * (A 202 closing a retry_wait row arrives with the sweeper in WI-05.) No open status is ever written
- * over a finished row (I15).
+ * in_flight (I10). A 202 matches id and an open status other than queued (in_flight or retry_wait), with no
+ * attempts guard, because a 202 is a fact, not a claim: it closes the row even after the sweeper requeued it
+ * (retry_wait) or another worker claimed it again (in_flight, newer attempts); that worker's own outcome
+ * write then matches nothing. No open status is ever written over a finished row (I15).
  */
 async function writeStatus(
   client: pg.PoolClient,
@@ -157,11 +163,14 @@ async function writeStatus(
     case "sent":
       res = await client.query(
         `WITH u AS (
-           UPDATE deliveries SET status = 'sent', sent_at = now(), lease_until = NULL
-           WHERE id = $1 AND status = 'in_flight'
-           RETURNING id, event_id)
+           UPDATE deliveries d SET status = 'sent', sent_at = now(), lease_until = NULL
+           FROM (SELECT id, status, attempts FROM deliveries WHERE id = $1 FOR UPDATE) prev
+           WHERE d.id = prev.id AND d.status IN ('in_flight', 'retry_wait')
+           RETURNING d.id, d.event_id, prev.status AS previous_status, prev.attempts AS row_attempts)
          INSERT INTO event_log (event_id, delivery_id, kind, detail)
-         SELECT event_id, id, 'sent', $2::jsonb FROM u`,
+         SELECT event_id, id, 'sent',
+                $2::jsonb || jsonb_build_object('previous_status', previous_status, 'row_attempts', row_attempts)
+         FROM u`,
         [d.id, base],
       );
       break;

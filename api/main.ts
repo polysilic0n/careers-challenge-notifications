@@ -1,3 +1,4 @@
+import { confirmDelivery } from "../core/callbacks.js";
 import { loadConfig } from "../core/config.js";
 import { createPool, ping } from "../core/db.js";
 import { errFields, log } from "../core/log.js";
@@ -28,6 +29,12 @@ async function main(): Promise<void> {
       const result = await deleteDevice(pool, token);
       // A cancel can promote the next event in a lane.
       if (result.kind === "invalidated" && result.cancelled > 0) notifier.poke();
+      return result;
+    },
+    confirmCallback: async (cb) => {
+      const result = await confirmDelivery(pool, cb);
+      // A confirm of an in_flight or retry_wait row can promote the next event in its lane.
+      if (result.kind === "confirmed" && result.promoted) notifier.poke();
       return result;
     },
   });

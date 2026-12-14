@@ -1,4 +1,5 @@
 import express from "express";
+import { parseCallback, type ConfirmResult, type GatewayCallback } from "../core/callbacks.js";
 import { parseDevice, type DeleteResult, type DeviceRegistration, type RegisterResult } from "../core/devices.js";
 import type { IngestResult } from "../core/ingest.js";
 import { errFields, log } from "../core/log.js";
@@ -13,6 +14,8 @@ export interface AppDeps {
   registerDevice: (d: DeviceRegistration) => Promise<RegisterResult>;
   /** Invalidates a token and cancels its open deliveries in one transaction; resolves only after COMMIT. */
   deleteDevice: (token: string) => Promise<DeleteResult>;
+  /** Confirms the delivery a gateway callback names; resolves only after COMMIT. */
+  confirmCallback: (cb: GatewayCallback) => Promise<ConfirmResult>;
 }
 
 export function createApp(deps: AppDeps): express.Express {
@@ -103,6 +106,49 @@ export function createApp(deps: AppDeps): express.Express {
       return;
     }
     res.status(200).json({ status: "invalidated", token, cancelled: result.cancelled });
+  });
+
+  // I14: always 200. The gateway sends each callback once and ignores the response (server.py:79-94), so a
+  // non-200 would only add noise; a lost confirm costs at most one resend, counted as ambiguous_resend.
+  // The body is read as text, so malformed JSON reaches the handler instead of the 4xx error handler below.
+  app.post("/callbacks/gateway", express.text({ type: () => true, limit: "16kb" }), async (req, res) => {
+    const raw = typeof req.body === "string" ? req.body : "";
+    const parsed = parseCallback(raw);
+    if (!parsed.ok) {
+      log("warn", "callback_invalid", { reason: parsed.error, body: raw.slice(0, 200) });
+      res.status(200).json({ status: "ignored" });
+      return;
+    }
+    const cb = parsed.value;
+    const ids = { event_id: cb.event_id, device_token: cb.device_token };
+    try {
+      const r = await deps.confirmCallback(cb);
+      switch (r.kind) {
+        case "confirmed":
+          log("info", "confirmed", {
+            ...ids,
+            delivery_id: Number(r.delivery_id),
+            user_id: r.user_id,
+            previous_status: r.previous_status,
+          });
+          if (r.promoted) log("info", "lane_promoted", { event_id: r.promoted, user_id: r.user_id });
+          break;
+        case "not_applied":
+          log("info", "callback_unmatched", { ...ids, status: r.status });
+          break;
+        case "unknown":
+          log("warn", "callback_unmatched", { ...ids, status: null });
+          break;
+      }
+    } catch (err) {
+      log("error", "callback_failed", { ...ids, ...errFields(err) });
+    }
+    res.status(200).json({ status: "ok" });
+  });
+  // Body-parser errors on the callback route (e.g. too large) still answer 200 (I14).
+  app.use("/callbacks/gateway", (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    log("warn", "callback_invalid", errFields(err));
+    res.status(200).json({ status: "ignored" });
   });
 
   // Malformed JSON from express.json() lands here.

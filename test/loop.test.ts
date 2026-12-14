@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Backoff } from "../core/backoff.js";
 import { ClaimLoop } from "../worker/loop.js";
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -115,23 +116,59 @@ test("kicks during a claim fold into one more claim", async () => {
   loop.stop();
 });
 
-test("a failing claim doesn't stop the loop; the next kick tries again", async () => {
+test("a failing claim backs off: kicks are ignored, then the loop claims again by itself", async () => {
   let claims = 0;
+  let fail = 2;
   const loop = new ClaimLoop<number>({
     claim: async () => {
       claims++;
-      if (claims === 1) throw new Error("db down");
+      if (fail > 0) {
+        fail--;
+        throw new Error("db down");
+      }
       return [];
     },
     process: async () => {},
     maxInFlight: 10,
     batch: 5,
     pollMs: 10_000,
+    backoff: new Backoff(30, 1000),
   });
   loop.kick();
   await tick();
+  assert.equal(claims, 1);
+  loop.kick();
+  loop.kick();
+  await tick(10);
+  assert.equal(claims, 1, "kicks during the back-off don't claim");
+  await tick(35);
+  assert.equal(claims, 2, "first retry after 30 ms, failed again");
+  await tick(35);
+  assert.equal(claims, 2, "second wait is 60 ms");
+  await tick(40);
+  assert.equal(claims, 3, "second retry succeeded");
   loop.kick();
   await tick();
-  assert.equal(claims, 2);
+  assert.equal(claims, 4, "after a success, kicks claim at once again");
   loop.stop();
+});
+
+test("stop cancels a pending back-off retry", async () => {
+  let claims = 0;
+  const loop = new ClaimLoop<number>({
+    claim: async () => {
+      claims++;
+      throw new Error("db down");
+    },
+    process: async () => {},
+    maxInFlight: 10,
+    batch: 5,
+    pollMs: 10_000,
+    backoff: new Backoff(10, 10),
+  });
+  loop.kick();
+  await tick();
+  loop.stop();
+  await tick(40);
+  assert.equal(claims, 1);
 });

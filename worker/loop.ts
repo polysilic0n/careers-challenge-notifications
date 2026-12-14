@@ -1,3 +1,4 @@
+import { Backoff } from "../core/backoff.js";
 import { errFields, log } from "../core/log.js";
 
 export interface LoopOptions<T> {
@@ -11,12 +12,15 @@ export interface LoopOptions<T> {
   batch: number;
   /** Delay before claiming again after a full claim (spec: 50 ms). */
   pollMs: number;
+  /** Back-off after a failed claim (database down); kicks are ignored until it runs out. */
+  backoff?: Backoff;
 }
 
 /**
  * The worker's claim loop (spec "Worker loop"). `kick()` is the single way in: LISTEN notifications, the
  * 100 ms tick and every finished send call it. Kicks during a claim fold into one more claim. A full claim
- * schedules the next one `pollMs` later, so a skipped notification costs at most that.
+ * schedules the next one `pollMs` later, so a skipped notification costs at most that. A failed claim
+ * (database down) backs off: kicks are ignored until the back-off timer claims again.
  */
 export class ClaimLoop<T> {
   private inFlight = 0;
@@ -24,15 +28,19 @@ export class ClaimLoop<T> {
   private again = false;
   private stopped = false;
   private pollTimer: NodeJS.Timeout | null = null;
+  private backoffTimer: NodeJS.Timeout | null = null;
+  private readonly backoff: Backoff;
 
-  constructor(private readonly opts: LoopOptions<T>) {}
+  constructor(private readonly opts: LoopOptions<T>) {
+    this.backoff = opts.backoff ?? new Backoff();
+  }
 
   get active(): number {
     return this.inFlight;
   }
 
   kick(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.backoffTimer !== null) return;
     if (this.claiming) {
       this.again = true;
       return;
@@ -43,7 +51,9 @@ export class ClaimLoop<T> {
   stop(): void {
     this.stopped = true;
     if (this.pollTimer !== null) clearTimeout(this.pollTimer);
+    if (this.backoffTimer !== null) clearTimeout(this.backoffTimer);
     this.pollTimer = null;
+    this.backoffTimer = null;
   }
 
   private async run(): Promise<void> {
@@ -58,9 +68,16 @@ export class ClaimLoop<T> {
         try {
           rows = await this.opts.claim(limit);
         } catch (err) {
-          log("warn", "claim failed", errFields(err));
+          const retryMs = this.backoff.fail();
+          log("warn", "claim failed", { retry_in_ms: retryMs, ...errFields(err) });
+          this.backoffTimer = setTimeout(() => {
+            this.backoffTimer = null;
+            this.kick();
+          }, retryMs);
           return;
         }
+        if (this.backoff.failing) log("info", "claim recovered");
+        this.backoff.reset();
         for (const row of rows) this.start(row);
         if (rows.length === limit) this.schedulePoll();
       } while (this.again);

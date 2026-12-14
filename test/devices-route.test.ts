@@ -16,6 +16,9 @@ async function withServer<T>(
     ingest: async () => {
       throw new Error("unused");
     },
+    confirmCallback: async () => {
+      throw new Error("unused");
+    },
     ...devices,
   }).listen(0);
   await new Promise<void>((resolve) => server.once("listening", resolve));

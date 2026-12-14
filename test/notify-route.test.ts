@@ -15,7 +15,7 @@ const body = {
 };
 
 async function withServer<T>(ingest: (n: Notify) => Promise<IngestResult>, fn: (url: string) => Promise<T>) {
-  const server = createApp({ checkDb: async () => {}, ingest, registerDevice: async () => { throw new Error("unused"); }, deleteDevice: async () => { throw new Error("unused"); } }).listen(0);
+  const server = createApp({ checkDb: async () => {}, ingest, registerDevice: async () => { throw new Error("unused"); }, deleteDevice: async () => { throw new Error("unused"); }, confirmCallback: async () => { throw new Error("unused"); } }).listen(0);
   await new Promise<void>((resolve) => server.once("listening", resolve));
   try {
     const { port } = server.address() as AddressInfo;

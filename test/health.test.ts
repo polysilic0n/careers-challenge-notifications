@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { createApp } from "../api/app.js";
 
 async function getHealth(checkDb: () => Promise<void>): Promise<number> {
-  const server = createApp({ checkDb, ingest: async () => ({ kind: "duplicate" }), registerDevice: async () => { throw new Error("unused"); }, deleteDevice: async () => { throw new Error("unused"); } }).listen(0);
+  const server = createApp({ checkDb, ingest: async () => ({ kind: "duplicate" }), registerDevice: async () => { throw new Error("unused"); }, deleteDevice: async () => { throw new Error("unused"); }, confirmCallback: async () => { throw new Error("unused"); } }).listen(0);
   await new Promise<void>((resolve) => server.once("listening", resolve));
   try {
     const { port } = server.address() as AddressInfo;
