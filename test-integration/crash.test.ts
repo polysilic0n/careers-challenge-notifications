@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import pg from "pg";
 import { confirmDelivery } from "../core/callbacks.js";
-import { claim, extendLease, recordOutcome, type AttemptInfo, type ClaimedDelivery } from "../core/deliveries.js";
+import { claim, markOnWire, recordOutcome, type AttemptInfo, type ClaimedDelivery } from "../core/deliveries.js";
 import { registerDevice } from "../core/devices.js";
 import { ingest } from "../core/ingest.js";
 import { migrate } from "../core/migrate.js";
@@ -32,8 +32,8 @@ async function notify(id: string, user: string, priority: Notify["priority"] = "
 }
 async function row(eventId: string, token: string) {
   return (
-    await pool.query<{ status: string; ready: boolean; attempts: number; lease_until: Date | null; confirmed_at: Date | null; next_attempt_at: Date }>(
-      "SELECT status, ready, attempts, lease_until, confirmed_at, next_attempt_at FROM deliveries WHERE event_id = $1 AND device_token = $2",
+    await pool.query<{ status: string; ready: boolean; attempts: number; lease_until: Date | null; confirmed_at: Date | null; next_attempt_at: Date; wire_attempt: number | null }>(
+      "SELECT status, ready, attempts, lease_until, confirmed_at, next_attempt_at, wire_attempt FROM deliveries WHERE event_id = $1 AND device_token = $2",
       [eventId, token],
     )
   ).rows[0]!;
@@ -158,11 +158,14 @@ test("the sweeper requeues only expired leases, logs lease_recovered and ambiguo
   await notify("e1", "u1");
   await notify("e2", "u1");
   await notify("f1", "u2");
-  await claim(pool, 50, "w1");
+  const claimed = await claim(pool, 50, "w1");
+  const e1 = find(claimed, "e1", "a");
+  assert.equal(await markOnWire(pool, e1.id, e1.attempts), true);
   await expireLeases("e1");
 
   const rec = await recoverExpiredLeases(pool, "sweeper");
   assert.deepEqual(rec.map((r) => r.event_id), ["e1"]);
+  assert.equal(rec[0]!.ambiguous, true);
   const r = await row("e1", "a");
   assert.equal(r.status, "retry_wait");
   assert.equal(r.lease_until, null);
@@ -203,11 +206,48 @@ test("sweeper vs lease extension: whichever commits first wins, the other matche
   await recoverExpiredLeases(pool, "sweeper", 1);
   const swept = (await row("e1", "a")).status === "retry_wait" ? "a" : "b";
   const other = swept === "a" ? "b" : "a";
-  assert.equal(await extendLease(pool, find(rows, "e1", swept).id, 1), false);
+  assert.equal(await markOnWire(pool, find(rows, "e1", swept).id, 1), false);
   // the other: the extension wins, so the next sweep leaves it alone.
-  assert.equal(await extendLease(pool, find(rows, "e1", other).id, 1), true);
+  assert.equal(await markOnWire(pool, find(rows, "e1", other).id, 1), true);
   assert.deepEqual(await recoverExpiredLeases(pool, "sweeper"), []);
   assert.equal((await row("e1", other)).status, "in_flight");
+});
+
+test("ambiguous_resend only for an attempt marked as reaching the wire (WI-06)", async () => {
+  await register("u1", "a", "b", "c");
+  await notify("e1", "u1");
+  const rows = await claim(pool, 50, "w1");
+  // a: marked, so it may have reached the gateway. b: never left the gate. c: marked on an earlier attempt only.
+  await markOnWire(pool, find(rows, "e1", "a").id, 1);
+  await markOnWire(pool, find(rows, "e1", "c").id, 1);
+  await recordOutcome(pool, find(rows, "e1", "c"), RETRY, info("503"));
+  await pool.query("UPDATE deliveries SET next_attempt_at = now() WHERE device_token = 'c'");
+  const [c2] = await claim(pool, 50, "w2");
+  assert.equal(c2!.device_token, "c");
+  assert.equal(c2!.attempts, 2);
+  await expireLeases();
+
+  const rec = await recoverExpiredLeases(pool, "sweeper");
+  const byToken = Object.fromEntries(rec.map((r) => [r.device_token, r.ambiguous]));
+  assert.deepEqual(byToken, { a: true, b: false, c: false });
+  assert.deepEqual(await kinds("e1", "a"), ["claimed", "lease_recovered", "ambiguous_resend"]);
+  assert.deepEqual(await kinds("e1", "b"), ["claimed", "lease_recovered"]);
+  const cKinds = await kinds("e1", "c");
+  assert.equal(cKinds.filter((k) => k === "ambiguous_resend").length, 0, "attempt 1's mark doesn't cover attempt 2");
+  const detail = await pool.query(
+    "SELECT detail->>'reached_wire' AS w FROM event_log WHERE kind = 'lease_recovered' AND detail->>'device_token' = 'b'",
+  );
+  assert.equal(detail.rows[0].w, "false");
+});
+
+test("a wire mark after the sweeper took the row back matches nothing", async () => {
+  await register("u1", "a");
+  await notify("e1", "u1");
+  const [d] = await claim(pool, 50, "w1");
+  await expireLeases();
+  await recoverExpiredLeases(pool, "sweeper");
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts), false, "the worker must not send");
+  assert.equal((await row("e1", "a")).wire_attempt, null);
 });
 
 test("concurrent sweeps recover each row once", async () => {
@@ -216,6 +256,7 @@ test("concurrent sweeps recover each row once", async () => {
     await notify(`e${i}`, `u${i}`);
   }
   await claim(pool, 50, "w1");
+  await pool.query("UPDATE deliveries SET wire_attempt = attempts WHERE status = 'in_flight'");
   await expireLeases();
   const results = await Promise.all([1, 2, 3, 4].map((n) => recoverExpiredLeases(pool, `s${n}`)));
   const ids = results.flat().map((r) => r.id);

@@ -47,7 +47,8 @@ export interface PushOptions {
   responseTimeoutMs?: number;
   /**
    * Runs once the gate has granted a slot, before any connection opens. Resolving false (or throwing)
-   * skips the send and frees the slot. The worker extends the lease here after a long gate wait.
+   * skips the send and frees the slot. The worker marks the attempt as reaching the wire here, and extends
+   * the lease after a long gate wait; nothing is sent before that write commits.
    */
   beforeConnect?: () => Promise<boolean>;
   /** Tests only: supplies the socket instead of opening a TCP connection. */
@@ -65,7 +66,7 @@ export const RESPONSE_TIMEOUT_MS = 5000;
  * Never rejects for gateway or network trouble; those come back as a result kind.
  */
 export async function push(gate: Gate, msg: PushMessage, opts: PushOptions): Promise<PushOutcome> {
-  const release = await gate.acquire();
+  const release = await gate.acquire(msg.priority); // I8: falls open their connections first
   if (opts.beforeConnect) {
     let go: boolean;
     try {

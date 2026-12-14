@@ -7,6 +7,15 @@ test("defaults: port 8080, auto-provision off", () => {
   assert.equal(c.port, 8080);
   assert.equal(c.autoProvisionDevices, false);
   assert.equal(c.callbackUrl, "http://localhost:8080/callbacks/gateway");
+  assert.equal(c.maxInFlight, 1500, "spec: 1,500 sends in flight per worker");
+});
+
+test("MAX_IN_FLIGHT is read and checked (WI-06)", () => {
+  assert.equal(loadConfig({ MAX_IN_FLIGHT: "50" }).maxInFlight, 50);
+  assert.equal(loadConfig({ MAX_IN_FLIGHT: "" }).maxInFlight, 1500, "compose passes an empty default through");
+  assert.throws(() => loadConfig({ MAX_IN_FLIGHT: "0" }), /MAX_IN_FLIGHT/);
+  assert.throws(() => loadConfig({ MAX_IN_FLIGHT: "-5" }), /MAX_IN_FLIGHT/);
+  assert.throws(() => loadConfig({ MAX_IN_FLIGHT: "fifty" }), /MAX_IN_FLIGHT/);
 });
 
 test("reads compose-style values", () => {

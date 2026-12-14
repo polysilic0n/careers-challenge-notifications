@@ -13,10 +13,14 @@ export interface Claimed extends ClaimedDelivery {
 export interface SenderDeps {
   gate: Gate;
   push: Omit<PushOptions, "beforeConnect">;
-  extendLease: (d: Claimed) => Promise<boolean>;
+  /**
+   * Marks the attempt as reaching the wire and restarts the lease (core/deliveries.ts `markOnWire`).
+   * False: the row is no longer this claim's, so the send is skipped.
+   */
+  markOnWire: (d: Claimed) => Promise<boolean>;
   record: (d: Claimed, action: Action, info: AttemptInfo) => Promise<RecordResult>;
   workerId: string;
-  /** Gate waits longer than this restart the lease before connecting. */
+  /** Gate waits longer than this are logged as `lease_extended` (every send restarts its lease). */
   extendLeaseAfterMs?: number;
   /** Waits between outcome-write retries when the database is unavailable. */
   recordRetryDelaysMs?: number[];
@@ -43,7 +47,8 @@ function describe(r: GatewayResult): string {
 }
 
 /**
- * One send task: wait for a gate slot, restart the lease if that wait was long, push, classify, record.
+ * One send task: wait for a gate slot, mark the attempt as reaching the wire (restarting the lease if that wait
+ * was long), push, classify, record.
  * No transaction, row lock or pooled client is held while the gateway call is outstanding (I9).
  */
 export function createSender(deps: SenderDeps): (d: Claimed) => Promise<void> {
@@ -62,18 +67,21 @@ export function createSender(deps: SenderDeps): (d: Claimed) => Promise<void> {
       worker_id: deps.workerId,
     };
 
+    // Every send writes its wire mark before connecting, so a lease recovery can tell an attempt that may have
+    // reached the gateway (ambiguous) from one that never left the gate. The same write restarts the lease, so the
+    // time spent at the gate and in this write never eats into the 8 s the gateway call needs (I11).
     const beforeConnect = async (): Promise<boolean> => {
       const waited = now() - d.claimedMono;
-      if (waited <= extendAfter) return true;
       try {
-        if (await deps.extendLease(d)) {
-          log("info", "lease_extended", { ...ids, gate_wait_ms: Math.round(waited) });
+        if (await deps.markOnWire(d)) {
+          if (waited > extendAfter) log("info", "lease_extended", { ...ids, gate_wait_ms: Math.round(waited) });
           return true;
         }
         log("warn", "send_dropped", { ...ids, reason: "lease_lost", gate_wait_ms: Math.round(waited) });
       } catch (err) {
-        // Without a lease the row may be requeued mid-send; leave it to the lease instead of risking a twin.
-        log("warn", "send_dropped", { ...ids, reason: "lease_extend_failed", ...errFields(err) });
+        // Unmarked, the attempt could reach the gateway without the sweeper counting it as ambiguous; and without
+        // a lease the row may be requeued mid-send. Leave it to the lease instead.
+        log("warn", "send_dropped", { ...ids, reason: "mark_failed", ...errFields(err) });
       }
       return false;
     };

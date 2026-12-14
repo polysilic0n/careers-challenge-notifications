@@ -62,14 +62,20 @@ export async function claim(pool: pg.Pool, limit: number, workerId: string): Pro
   return res.rows;
 }
 
+/** The lease the claim and `markOnWire` start: `interval '8 seconds'` in their SQL (I11). */
+export const LEASE_MS = 8000;
+
 /**
- * Restarts the lease after a long wait for the connection gate, so the lease still covers the whole
- * gateway call (I11). Guarded like a failure write (I10): false means the row is no longer this claim's
- * (finished, cancelled, or requeued and claimed again), and the caller must not send.
+ * Runs after the gate grants a slot and before the connection opens: records that this attempt may reach the
+ * gateway (`wire_attempt = attempts`) and restarts the lease, so the lease covers the whole gateway call however
+ * long the gate and this write took (I11). The sweeper logs `ambiguous_resend` only for recoveries of marked
+ * attempts. Guarded like a failure write (I10): false means the row is no longer this claim's (finished,
+ * cancelled, or requeued and perhaps claimed again), and the caller must not send. Not a status change, so no
+ * event_log row.
  */
-export async function extendLease(pool: pg.Pool, id: string, attempts: number): Promise<boolean> {
+export async function markOnWire(pool: pg.Pool, id: string, attempts: number): Promise<boolean> {
   const res = await pool.query(
-    `UPDATE deliveries SET lease_until = now() + interval '8 seconds'
+    `UPDATE deliveries SET wire_attempt = attempts, lease_until = now() + interval '8 seconds'
      WHERE id = $1 AND attempts = $2 AND status = 'in_flight'`,
     [id, attempts],
   );

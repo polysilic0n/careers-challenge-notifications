@@ -3,8 +3,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Backoff } from "../core/backoff.js";
 import { loadConfig } from "../core/config.js";
 import { createPool, ping } from "../core/db.js";
-import { claim, CLAIM_BATCH, extendLease, recordOutcome } from "../core/deliveries.js";
-import { Gate } from "../core/gate.js";
+import { claim, CLAIM_BATCH, LEASE_MS, markOnWire, recordOutcome } from "../core/deliveries.js";
+import { Gate, maxGateQueue } from "../core/gate.js";
+import { CONNECT_TIMEOUT_MS } from "../core/gateway.js";
 import { errFields, log } from "../core/log.js";
 import { recoverExpiredLeases, repairLanes } from "../core/sweeper.js";
 import { startListener } from "./listen.js";
@@ -12,8 +13,10 @@ import { ClaimLoop } from "./loop.js";
 import { createSender, type Claimed } from "./send.js";
 import { Sweeper } from "./sweep.js";
 
-const MAX_IN_FLIGHT = 1500; // spec "Worker loop"; configurable in WI-06
 const CONNECT_GATE = 4; // I18
+// Kept out of the lease when sizing the gate queue: the pre-connect write in each of the 3 rounds, and the time
+// from the claim's now() to the gate (see maxGateQueue).
+const GATE_QUEUE_MARGIN_MS = 1000;
 const TICK_MS = 100; // retries whose back-off has run out
 const FULL_POLL_MS = 50;
 
@@ -34,10 +37,15 @@ async function main(): Promise<void> {
   }
   const workerId = `${hostname()}:${process.pid}`;
 
+  // The loop is created below; the gate only kicks it once sends are running.
+  let kickLoop = (): void => {};
+  const gate = new Gate(CONNECT_GATE, () => kickLoop());
+  const gateQueueMax = maxGateQueue(CONNECT_GATE, LEASE_MS, CONNECT_TIMEOUT_MS, GATE_QUEUE_MARGIN_MS);
+
   const send = createSender({
-    gate: new Gate(CONNECT_GATE),
+    gate,
     push: { gatewayUrl: config.gatewayUrl, callbackUrl: config.callbackUrl },
-    extendLease: (d) => extendLease(pool, d.id, d.attempts),
+    markOnWire: (d) => markOnWire(pool, d.id, d.attempts),
     record: (d, action, info) => recordOutcome(pool, d, action, info),
     workerId,
   });
@@ -51,10 +59,13 @@ async function main(): Promise<void> {
       return rows.map((r) => ({ ...r, claimedMono: at }));
     },
     process: send,
-    maxInFlight: MAX_IN_FLIGHT,
+    maxInFlight: config.maxInFlight,
     batch: CLAIM_BATCH,
     pollMs: FULL_POLL_MS,
+    // Backpressure (spec "Worker loop" step 2): claim only what the gate can start within the lease.
+    room: () => gateQueueMax - gate.waiting,
   });
+  kickLoop = () => loop.kick();
 
   const sweeper = new Sweeper({
     sweep: async () => {
@@ -68,7 +79,7 @@ async function main(): Promise<void> {
           device_token: r.device_token,
           attempt: r.attempts,
           worker_id: workerId,
-          ambiguous_resend: true,
+          ambiguous_resend: r.ambiguous,
         });
       }
       const repaired = await repairLanes(pool, workerId);
@@ -85,7 +96,8 @@ async function main(): Promise<void> {
     worker_id: workerId,
     gatewayUrl: config.gatewayUrl,
     callbackUrl: config.callbackUrl,
-    max_in_flight: MAX_IN_FLIGHT,
+    max_in_flight: config.maxInFlight,
+    gate_queue_max: gateQueueMax,
   });
   loop.kick();
 

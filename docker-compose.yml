@@ -54,6 +54,8 @@ services:
     command: ["node", "dist/worker/main.js"]
     environment:
       <<: *app-env
+      # Sends in flight per worker; the priority scenario runs with MAX_IN_FLIGHT=50 (WI-06).
+      MAX_IN_FLIGHT: ${MAX_IN_FLIGHT:-1500}
     depends_on:
       postgres:
         condition: service_healthy

@@ -43,16 +43,17 @@ const row = (): Claimed => ({
 
 const applied: RecordResult = { applied: true, invalidated: false, cancelled: [], promoted: [] };
 
-function setup(extend: () => Promise<boolean>, record?: (a: Action, i: AttemptInfo) => Promise<RecordResult>) {
+function setup(mark: () => Promise<boolean>, record?: (a: Action, i: AttemptInfo) => Promise<RecordResult>) {
   const gate = new Gate(1);
-  const extendCalls: string[] = [];
+  /** One entry per markOnWire call: "<id>/<attempts>". */
+  const markCalls: string[] = [];
   const recorded: Action[] = [];
   const send = createSender({
     gate,
     push: { gatewayUrl: url, callbackUrl: "http://localhost:8080/callbacks/gateway" },
-    extendLease: async (d) => {
-      extendCalls.push(`${d.id}/${d.attempts}`);
-      return extend();
+    markOnWire: async (d) => {
+      markCalls.push(`${d.id}/${d.attempts}`);
+      return mark();
     },
     record: async (_d, a, i) => {
       recorded.push(a);
@@ -62,7 +63,7 @@ function setup(extend: () => Promise<boolean>, record?: (a: Action, i: AttemptIn
     extendLeaseAfterMs: 30,
     recordRetryDelaysMs: [1, 1, 1],
   });
-  return { gate, send, extendCalls, recorded };
+  return { gate, send, markCalls, recorded };
 }
 
 /** Holds the gate's only slot for `ms`, then runs one send. */
@@ -78,23 +79,23 @@ test("a slow gate restarts the lease before connecting, then sends", async () =>
   const before = requests;
   const s = setup(async () => true);
   await slowGate(s, 60);
-  assert.deepEqual(s.extendCalls, ["7/2"], "guarded by this claim's id and attempts");
+  assert.deepEqual(s.markCalls, ["7/2"], "guarded by this claim's id and attempts");
   assert.equal(requests - before, 1);
   assert.deepEqual(s.recorded, [{ status: "sent", kind: "sent" }]);
   assert.equal(s.gate.inUse, 0);
 });
 
-test("a slow gate whose lease extension matches nothing drops the send", async () => {
+test("a slow gate whose wire mark matches nothing drops the send", async () => {
   const before = requests;
   const s = setup(async () => false);
   await slowGate(s, 60);
-  assert.equal(s.extendCalls.length, 1);
+  assert.equal(s.markCalls.length, 1);
   assert.equal(requests - before, 0, "no request reached the gateway");
   assert.deepEqual(s.recorded, [], "nothing recorded: the row is no longer this claim's");
   assert.equal(s.gate.inUse, 0, "slot freed");
 });
 
-test("a lease extension that errors also drops the send", async () => {
+test("a wire mark that errors also drops the send", async () => {
   const before = requests;
   const s = setup(async () => {
     throw new Error("db down");
@@ -105,13 +106,35 @@ test("a lease extension that errors also drops the send", async () => {
   assert.equal(s.gate.inUse, 0);
 });
 
-test("a quick gate doesn't touch the lease", async () => {
+test("a quick gate marks the attempt too, then sends", async () => {
   const before = requests;
   const s = setup(async () => true);
   await s.send(row());
-  assert.deepEqual(s.extendCalls, []);
+  assert.deepEqual(s.markCalls, ["7/2"]);
   assert.equal(requests - before, 1);
   assert.equal(s.recorded.length, 1);
+});
+
+test("a quick gate whose wire mark matches nothing never reaches the gateway", async () => {
+  const before = requests;
+  const s = setup(async () => false);
+  await s.send(row());
+  assert.deepEqual(s.markCalls, ["7/2"]);
+  assert.equal(requests - before, 0, "the sweeper took the row back; sending would be an unmarked attempt");
+  assert.deepEqual(s.recorded, []);
+  assert.equal(s.gate.inUse, 0);
+});
+
+test("no byte is sent before the wire mark has committed", async () => {
+  const before = requests;
+  let resolveMark!: (v: boolean) => void;
+  const s = setup(() => new Promise<boolean>((r) => (resolveMark = r)));
+  const done = s.send(row());
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(requests - before, 0, "still waiting on the mark");
+  resolveMark(true);
+  await done;
+  assert.equal(requests - before, 1);
 });
 
 test("an outcome write that fails is retried with the same action and attempt info", async () => {

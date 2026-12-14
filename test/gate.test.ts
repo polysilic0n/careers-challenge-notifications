@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { test } from "node:test";
-import { Gate } from "../core/gate.js";
+import { Gate, maxGateQueue } from "../core/gate.js";
 import { push, type PushMessage } from "../core/gateway.js";
 
 const msg: PushMessage = { event_id: "e1", device_token: "t1", title: "x", body: "y", priority: "high" };
@@ -47,6 +47,63 @@ test("releasing twice frees one slot only", async () => {
   await new Promise((r) => setImmediate(r));
   assert.equal(got, 1);
   assert.equal(gate2.inUse, 1);
+});
+
+test("a freed slot goes to a waiting high-priority caller first, FIFO within each priority (I8)", async () => {
+  const gate = new Gate(1);
+  const hold = await gate.acquire("normal");
+  const order: string[] = [];
+  const wait = (name: string, p: "high" | "normal") =>
+    gate.acquire(p).then((release) => {
+      order.push(name);
+      release();
+    });
+  const all = Promise.all([wait("n1", "normal"), wait("n2", "normal"), wait("h1", "high"), wait("h2", "high"), wait("n3", "normal")]);
+  assert.equal(gate.waiting, 5);
+  hold();
+  await all;
+  assert.deepEqual(order, ["h1", "h2", "n1", "n2", "n3"]);
+  assert.equal(gate.inUse, 0);
+  assert.equal(gate.waiting, 0);
+});
+
+test("push asks the gate with the message's priority", async () => {
+  const gate = new Gate(1);
+  const hold = await gate.acquire();
+  const order: string[] = [];
+  // beforeConnect says no, so nothing connects: only the order the gate grants slots in matters.
+  const opts = { gatewayUrl: "http://127.0.0.1:1", callbackUrl: "http://x/cb" };
+  const n = push(gate, { ...msg, priority: "normal" }, { ...opts, beforeConnect: async () => (order.push("normal"), false) });
+  const h = push(gate, { ...msg, priority: "high" }, { ...opts, beforeConnect: async () => (order.push("high"), false) });
+  hold();
+  await Promise.all([n, h]);
+  assert.deepEqual(order, ["high", "normal"]);
+});
+
+test("onRelease runs after every release, once the slot has passed on", async () => {
+  const seen: [number, number][] = [];
+  const gate: Gate = new Gate(1, () => seen.push([gate.inUse, gate.waiting]));
+  const a = await gate.acquire();
+  const b = gate.acquire();
+  a();
+  a(); // a second release is a no-op and doesn't call back again
+  (await b)();
+  assert.deepEqual(seen, [
+    [1, 0],
+    [0, 0],
+  ]);
+});
+
+test("gate queue bound: every waiter starts within the lease even if each connect takes the full timeout", () => {
+  assert.equal(maxGateQueue(4, 8000, 2000, 1000), 12);
+  assert.equal(maxGateQueue(4, 8000, 2000, 0), 16);
+  assert.equal(maxGateQueue(1, 2500, 2000, 1000), 0, "never negative, and 0 when one round doesn't fit");
+  // Worst case for the last waiter (index n-1): floor((n-1)/slots)+1 full rounds before it gets a slot.
+  for (const [slots, lease, ct, margin] of [[4, 8000, 2000, 1000], [3, 9000, 2000, 500], [2, 8000, 1500, 1000]] as const) {
+    const n = maxGateQueue(slots, lease, ct, margin);
+    assert.ok((Math.floor((n - 1) / slots) + 1) * ct <= lease - margin, `last waiter fits (${slots}, ${lease}, ${ct})`);
+    assert.ok((Math.floor(n / slots) + 1) * ct > lease - margin, `one more would not (${slots}, ${lease}, ${ct})`);
+  }
 });
 
 /** A socket that never finishes connecting, so only the connect timeout can end the attempt. */

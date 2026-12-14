@@ -14,6 +14,12 @@ export interface LoopOptions<T> {
   pollMs: number;
   /** Back-off after a failed claim (database down); kicks are ignored until it runs out. */
   backoff?: Backoff;
+  /**
+   * Most new rows the connection gate can take now and still start each within its lease (spec "Worker
+   * loop" step 2). At 0 nothing is claimed and the rows stay queued, unowned; the gate kicks the loop when
+   * its queue shrinks. Unbounded if absent.
+   */
+  room?: () => number;
 }
 
 /**
@@ -63,7 +69,9 @@ export class ClaimLoop<T> {
         this.again = false;
         const free = this.opts.maxInFlight - this.inFlight;
         if (free <= 0 || this.stopped) return; // a finishing send kicks again
-        const limit = Math.min(this.opts.batch, free);
+        const room = this.opts.room ? this.opts.room() : Infinity;
+        if (room <= 0) return; // the gate kicks again when its queue shrinks
+        const limit = Math.min(this.opts.batch, free, room);
         let rows: T[];
         try {
           rows = await this.opts.claim(limit);

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import pg from "pg";
-import { claim, extendLease, recordOutcome, type AttemptInfo, type ClaimedDelivery } from "../core/deliveries.js";
+import { claim, markOnWire, recordOutcome, type AttemptInfo, type ClaimedDelivery } from "../core/deliveries.js";
 import { deleteDevice, registerDevice } from "../core/devices.js";
 import { ingest } from "../core/ingest.js";
 import { migrate } from "../core/migrate.js";
@@ -35,8 +35,8 @@ async function notify(id: string, user: string, priority: Notify["priority"] = "
 
 async function row(eventId: string, token: string) {
   return (
-    await pool.query<{ status: string; ready: boolean; attempts: number; lease_until: Date | null; next_attempt_at: Date; sent_at: Date | null; last_error: string | null }>(
-      "SELECT status, ready, attempts, lease_until, next_attempt_at, sent_at, last_error FROM deliveries WHERE event_id = $1 AND device_token = $2",
+    await pool.query<{ status: string; ready: boolean; attempts: number; lease_until: Date | null; next_attempt_at: Date; sent_at: Date | null; last_error: string | null; wire_attempt: number | null }>(
+      "SELECT status, ready, attempts, lease_until, next_attempt_at, sent_at, last_error, wire_attempt FROM deliveries WHERE event_id = $1 AND device_token = $2",
       [eventId, token],
     )
   ).rows[0]!;
@@ -269,30 +269,43 @@ test("a 202 after DELETE /devices cancelled the row changes nothing", async () =
   assert.deepEqual(await kinds("e1", "a"), ["claimed", "cancelled", "attempt"], "the attempt is still on the timeline");
 });
 
-test("lease extension is guarded by id, attempts and in_flight", async () => {
+test("the wire mark and lease extension are guarded by id, attempts and in_flight", async () => {
   await register("u1", "a");
   await notify("e1", "u1");
   const [d] = await claim(pool, 50, "w1");
   const before = (await row("e1", "a")).lease_until!;
   await new Promise((res) => setTimeout(res, 20));
 
-  assert.equal(await extendLease(pool, d!.id, d!.attempts), true);
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts), true);
   const extended = (await row("e1", "a")).lease_until!;
   assert.ok(extended > before, "lease restarted from now");
+  assert.equal((await row("e1", "a")).wire_attempt, d!.attempts, "marked as reaching the wire");
 
-  assert.equal(await extendLease(pool, d!.id, d!.attempts - 1), false, "stale attempts");
-  assert.equal(await extendLease(pool, d!.id, d!.attempts + 1), false, "a later claim's attempts");
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts - 1), false, "stale attempts");
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts + 1), false, "a later claim's attempts");
   assert.equal((await row("e1", "a")).lease_until!.getTime(), extended.getTime());
 
   // Requeued (as the WI-05 sweeper will) and claimed again: the old claim can't extend.
   await pool.query("UPDATE deliveries SET status = 'retry_wait', next_attempt_at = now() WHERE id = $1", [d!.id]);
-  assert.equal(await extendLease(pool, d!.id, d!.attempts), false, "not in_flight");
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts), false, "not in_flight");
   const [again] = await claim(pool, 50, "w2");
-  assert.equal(await extendLease(pool, d!.id, d!.attempts), false, "the row is the new claim's now");
-  assert.equal(await extendLease(pool, again!.id, again!.attempts), true);
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts), false, "the row is the new claim's now");
+  assert.equal(await markOnWire(pool, again!.id, again!.attempts), true);
 
   await recordOutcome(pool, again!, SENT, info());
-  assert.equal(await extendLease(pool, again!.id, again!.attempts), false, "finished");
+  assert.equal(await markOnWire(pool, again!.id, again!.attempts), false, "finished");
+});
+
+test("every wire mark restarts the lease from its own now(), however soon after the claim (I11)", async () => {
+  await register("u1", "a");
+  await notify("e1", "u1");
+  const [d] = await claim(pool, 50, "w1");
+  const before = (await row("e1", "a")).lease_until!;
+  await new Promise((res) => setTimeout(res, 20));
+  assert.equal(await markOnWire(pool, d!.id, d!.attempts), true);
+  const r = await row("e1", "a");
+  assert.ok(r.lease_until!.getTime() > before.getTime(), "the time spent before the mark doesn't shorten the lease");
+  assert.equal(r.wire_attempt, 1);
 });
 
 test("race: concurrent ingest and finishes never leave a lane stuck, and order holds", async () => {

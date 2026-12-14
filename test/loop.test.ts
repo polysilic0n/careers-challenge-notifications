@@ -172,3 +172,33 @@ test("stop cancels a pending back-off retry", async () => {
   await tick(40);
   assert.equal(claims, 1);
 });
+
+test("backpressure: claims no more than the gate's room, nothing at 0, and claims again when room returns", async () => {
+  const limits: number[] = [];
+  let room = 3;
+  const loop = new ClaimLoop<number>({
+    claim: async (limit) => {
+      limits.push(limit);
+      return Array.from({ length: limit }, (_, i) => i);
+    },
+    process: () => new Promise(() => {}),
+    maxInFlight: 1500,
+    batch: 50,
+    pollMs: 10_000,
+    room: () => room,
+  });
+  loop.kick();
+  await tick();
+  assert.deepEqual(limits, [3], "bounded by room, not by batch or free slots");
+
+  room = 0;
+  loop.kick();
+  await tick();
+  assert.deepEqual(limits, [3], "no room: no claim, rows stay queued in the database");
+
+  room = 2; // the gate's queue shrank; its onRelease kicks the loop
+  loop.kick();
+  await tick();
+  assert.deepEqual(limits, [3, 2]);
+  loop.stop();
+});

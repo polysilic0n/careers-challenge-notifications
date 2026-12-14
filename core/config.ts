@@ -5,6 +5,8 @@ export interface Config {
   callbackUrl: string;
   autoProvisionDevices: boolean;
   pgPoolMax: number;
+  /** Most sends in flight per worker (spec "Worker loop"; the priority scenario lowers it to 50). */
+  maxInFlight: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -54,5 +56,6 @@ export function loadConfig(env: Env = process.env): Config {
     callbackUrl: parseUrl("CALLBACK_URL", env.CALLBACK_URL, "http://localhost:8080/callbacks/gateway"),
     autoProvisionDevices: parseBool("AUTO_PROVISION_DEVICES", env.AUTO_PROVISION_DEVICES, false),
     pgPoolMax: parseInt10("PG_POOL_MAX", env.PG_POOL_MAX, 10, 1, 1000),
+    maxInFlight: parseInt10("MAX_IN_FLIGHT", env.MAX_IN_FLIGHT, 1500, 1, 100_000),
   };
 }
