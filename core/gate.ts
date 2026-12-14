@@ -60,6 +60,9 @@ export class Gate {
  * within floor(i / max) + 1 rounds, each at most `connectTimeoutMs` plus the pre-connect write, so the queue
  * may hold max × floor((lease − margin) / connect timeout) waiters: 4 × floor(7 s / 2 s) = 12.
  * The margin covers the pre-connect write in each round and the gap between the claim and the gate.
+ * It bounds normal rows at their claim only (WI-06b): falls are claimed past it and join the front of the queue,
+ * so falls arriving later can still push an admitted normal waiter past its lease. That costs a resend, never a
+ * duplicate: the waiter's `markOnWire` then matches nothing.
  */
 export function maxGateQueue(slots: number, leaseMs: number, connectTimeoutMs: number, marginMs: number): number {
   return slots * Math.max(0, Math.floor((leaseMs - marginMs) / connectTimeoutMs));

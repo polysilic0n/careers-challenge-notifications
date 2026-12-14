@@ -173,12 +173,17 @@ test("stop cancels a pending back-off retry", async () => {
   assert.equal(claims, 1);
 });
 
-test("backpressure: claims no more than the gate's room, nothing at 0, and claims again when room returns", async () => {
-  const limits: number[] = [];
+test("backpressure binds normal rows only: falls are claimed first, normals up to the gate's room", async (t) => {
+  const calls: [number, boolean][] = [];
   let room = 3;
   const loop = new ClaimLoop<number>({
-    claim: async (limit) => {
-      limits.push(limit);
+    claim: async (limit, highOnly) => {
+      calls.push([limit, highOnly]);
+      // One fall ready; it joins the gate queue, which takes one unit of room.
+      if (highOnly) {
+        room -= 1;
+        return [1];
+      }
       return Array.from({ length: limit }, (_, i) => i);
     },
     process: () => new Promise(() => {}),
@@ -187,18 +192,79 @@ test("backpressure: claims no more than the gate's room, nothing at 0, and claim
     pollMs: 10_000,
     room: () => room,
   });
+  t.after(() => loop.stop()); // a failing assertion must not leave the poll timer running
   loop.kick();
   await tick();
-  assert.deepEqual(limits, [3], "bounded by room, not by batch or free slots");
+  assert.deepEqual(
+    calls,
+    [
+      [50, true],
+      [2, false],
+    ],
+    "falls first, unbounded by room; then normals up to the room the falls left",
+  );
+  loop.stop();
+});
 
-  room = 0;
+test("a full gate queue of normal sends doesn't stop a high claim (WI-06b)", async (t) => {
+  const calls: [number, boolean][] = [];
+  const loop = new ClaimLoop<number>({
+    claim: async (limit, highOnly) => {
+      calls.push([limit, highOnly]);
+      return highOnly ? [7] : Array.from({ length: limit }, (_, i) => i);
+    },
+    process: () => new Promise(() => {}),
+    maxInFlight: 1500,
+    batch: 50,
+    pollMs: 10_000,
+    room: () => 0, // 12 normal sends already waiting at the gate
+  });
   loop.kick();
   await tick();
-  assert.deepEqual(limits, [3], "no room: no claim, rows stay queued in the database");
+  assert.deepEqual(calls, [[50, true]], "the fall is claimed; no normal claim at room 0");
+  assert.equal(loop.active, 1);
+  loop.stop();
+});
 
-  room = 2; // the gate's queue shrank; its onRelease kicks the loop
+test("when the gate has room for a whole batch, one claim as before (high first inside the statement)", async (t) => {
+  const calls: [number, boolean][] = [];
+  const loop = new ClaimLoop<number>({
+    claim: async (limit, highOnly) => {
+      calls.push([limit, highOnly]);
+      return [];
+    },
+    process: () => new Promise(() => {}),
+    maxInFlight: 1500,
+    batch: 50,
+    pollMs: 10_000,
+    room: () => 12 + 50,
+  });
+  t.after(() => loop.stop());
   loop.kick();
   await tick();
-  assert.deepEqual(limits, [3, 2]);
+  assert.deepEqual(calls, [[50, false]]);
+  loop.stop();
+});
+
+test("a high claim still respects the in-flight cap", async (t) => {
+  const calls: [number, boolean][] = [];
+  const loop = new ClaimLoop<number>({
+    claim: async (limit, highOnly) => {
+      calls.push([limit, highOnly]);
+      return Array.from({ length: limit }, (_, i) => i);
+    },
+    process: () => new Promise(() => {}),
+    maxInFlight: 3,
+    batch: 50,
+    pollMs: 10_000,
+    room: () => 0,
+  });
+  t.after(() => loop.stop());
+  loop.kick();
+  await tick();
+  assert.deepEqual(calls, [[3, true]], "capped at the free slots; nothing left for normals");
+  loop.kick();
+  await tick();
+  assert.equal(calls.length, 1, "full: no claim at all");
   loop.stop();
 });

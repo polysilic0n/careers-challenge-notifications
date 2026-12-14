@@ -27,14 +27,22 @@ export const CLAIM_BATCH = 50;
  * The rows are locked in their own CTE, which Postgres runs once. In the `WHERE id IN (… LIMIT … FOR UPDATE
  * SKIP LOCKED)` form, a plan that puts the subquery on the inner side of a nested loop re-runs it per outer
  * row and claims past the limit: 200 rows for limit 5 (test-integration/crash.test.ts, "never exceeds").
+ * `highOnly` restricts the claim to high-priority rows: the worker uses it when the gate's queue is full, so
+ * backpressure never holds a fall back (spec "Worker loop" step 2).
  */
-export async function claim(pool: pg.Pool, limit: number, workerId: string): Promise<ClaimedDelivery[]> {
+export async function claim(
+  pool: pg.Pool,
+  limit: number,
+  workerId: string,
+  highOnly = false,
+): Promise<ClaimedDelivery[]> {
   const res = await pool.query<ClaimedDelivery>(
     `WITH due AS (
        SELECT d.id FROM deliveries d
        WHERE d.ready
          AND d.status IN ('queued', 'retry_wait')
          AND d.next_attempt_at <= now()
+         AND d.priority >= $3::smallint  -- 1 with highOnly: falls past a full gate queue (WI-06b)
        ORDER BY d.priority DESC, d.next_attempt_at
        LIMIT $1
        FOR UPDATE SKIP LOCKED
@@ -57,7 +65,7 @@ export async function claim(pool: pg.Pool, limit: number, workerId: string): Pro
             e.title, e.body, now() AS claimed_at
      FROM c JOIN events e ON e.event_id = c.event_id
      ORDER BY c.priority DESC, c.next_attempt_at`,
-    [limit, workerId],
+    [limit, workerId, highOnly ? 1 : 0],
   );
   return res.rows;
 }

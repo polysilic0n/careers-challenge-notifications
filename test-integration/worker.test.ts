@@ -308,6 +308,18 @@ test("every wire mark restarts the lease from its own now(), however soon after 
   assert.equal(r.wire_attempt, 1);
 });
 
+test("a highOnly claim takes falls only, even with older normal rows ready (WI-06b)", async () => {
+  await register("u1", "a");
+  await register("u2", "b");
+  await notify("n1", "u1", "normal");
+  await notify("h1", "u2", "high");
+  const high = await claim(pool, 50, "w1", true);
+  assert.deepEqual(high.map((r) => r.event_id), ["h1"]);
+  assert.equal((await row("n1", "a")).status, "queued", "the normal row stays queued, unowned");
+  const rest = await claim(pool, 50, "w1");
+  assert.deepEqual(rest.map((r) => r.event_id), ["n1"]);
+});
+
 test("race: concurrent ingest and finishes never leave a lane stuck, and order holds", async () => {
   const users = ["r1", "r2", "r3"];
   for (const u of users) await register(u, `${u}a`, `${u}b`);

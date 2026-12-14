@@ -51,18 +51,18 @@ async function main(): Promise<void> {
   });
 
   const loop = new ClaimLoop<Claimed>({
-    claim: async (limit) => {
+    claim: async (limit, highOnly) => {
       // Read before the query: lease_until comes from the statement's now(), so claim latency must count
       // toward the gate-wait threshold too.
       const at = performance.now();
-      const rows = await claim(pool, limit, workerId);
+      const rows = await claim(pool, limit, workerId, highOnly);
       return rows.map((r) => ({ ...r, claimedMono: at }));
     },
     process: send,
     maxInFlight: config.maxInFlight,
     batch: CLAIM_BATCH,
     pollMs: FULL_POLL_MS,
-    // Backpressure (spec "Worker loop" step 2): claim only what the gate can start within the lease.
+    // Backpressure (spec "Worker loop" step 2): claim only the normal rows the gate can start within the lease.
     room: () => gateQueueMax - gate.waiting,
   });
   kickLoop = () => loop.kick();

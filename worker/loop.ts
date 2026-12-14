@@ -2,8 +2,11 @@ import { Backoff } from "../core/backoff.js";
 import { errFields, log } from "../core/log.js";
 
 export interface LoopOptions<T> {
-  /** Claims up to `limit` rows. May reject (database down); the next tick tries again. */
-  claim: (limit: number) => Promise<T[]>;
+  /**
+   * Claims up to `limit` rows, high priority first; with `highOnly`, high-priority rows only. May reject
+   * (database down); the next tick tries again.
+   */
+  claim: (limit: number, highOnly: boolean) => Promise<T[]>;
   /** Sends one row and records its outcome. Should not reject; a rejection is logged. */
   process: (row: T) => Promise<void>;
   /** Most sends in flight at once (spec: 1,500). */
@@ -15,8 +18,10 @@ export interface LoopOptions<T> {
   /** Back-off after a failed claim (database down); kicks are ignored until it runs out. */
   backoff?: Backoff;
   /**
-   * Most new rows the connection gate can take now and still start each within its lease (spec "Worker
-   * loop" step 2). At 0 nothing is claimed and the rows stay queued, unowned; the gate kicks the loop when
+   * Most new normal-priority rows the connection gate can take now and still start each within its lease (spec
+   * "Worker loop" step 2). It binds normal rows only: high-priority rows are always claimed (I8, WI-06b) and go
+   * to the front of the gate queue, so falls claimed later can still delay an admitted normal row past its lease
+   * (a resend, not a duplicate). Normal rows that don't fit stay queued, unowned; the gate kicks the loop when
    * its queue shrinks. Unbounded if absent.
    */
   room?: () => number;
@@ -69,12 +74,21 @@ export class ClaimLoop<T> {
         this.again = false;
         const free = this.opts.maxInFlight - this.inFlight;
         if (free <= 0 || this.stopped) return; // a finishing send kicks again
-        const room = this.opts.room ? this.opts.room() : Infinity;
-        if (room <= 0) return; // the gate kicks again when its queue shrinks
-        const limit = Math.min(this.opts.batch, free, room);
-        let rows: T[];
+        const want = Math.min(this.opts.batch, free);
+        const room = this.room();
+        let full: boolean;
         try {
-          rows = await this.opts.claim(limit);
+          if (room >= want) {
+            // Backpressure doesn't bind: one claim, high priority first (spec "Claim").
+            full = (await this.claimAndStart(want, false)) === want;
+          } else {
+            // Backpressure binds normal rows only: falls are claimed first and never wait for gate room (I8).
+            const high = await this.claimAndStart(want, true);
+            // Read again: the falls just started joined the gate queue (at its front) and took in-flight slots.
+            const limit = Math.min(this.opts.batch, this.opts.maxInFlight - this.inFlight, this.room());
+            const rest = limit > 0 ? await this.claimAndStart(limit, false) : 0;
+            full = high === want || (limit > 0 && rest === limit);
+          }
         } catch (err) {
           const retryMs = this.backoff.fail();
           log("warn", "claim failed", { retry_in_ms: retryMs, ...errFields(err) });
@@ -86,12 +100,22 @@ export class ClaimLoop<T> {
         }
         if (this.backoff.failing) log("info", "claim recovered");
         this.backoff.reset();
-        for (const row of rows) this.start(row);
-        if (rows.length === limit) this.schedulePoll();
+        if (full) this.schedulePoll();
       } while (this.again);
     } finally {
       this.claiming = false;
     }
+  }
+
+  private room(): number {
+    return this.opts.room ? this.opts.room() : Infinity;
+  }
+
+  /** Claims and starts the rows; returns how many. Starting is synchronous, so the gate queue is current after. */
+  private async claimAndStart(limit: number, highOnly: boolean): Promise<number> {
+    const rows = await this.opts.claim(limit, highOnly);
+    for (const row of rows) this.start(row);
+    return rows.length;
   }
 
   private start(row: T): void {
