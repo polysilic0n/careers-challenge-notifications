@@ -398,3 +398,49 @@ markdown
 - `EXPLAIN ANALYZE` of the claim with 10,000 queued rows is still open from WI-04. The priority run had 10,000+ queued rows and claims kept up, but I didn't capture a plan.
 
 **Me:**
+
+## WI-06b: Falls bypass backpressure · 2026-12-13 · uncommitted (on 964de2e)
+
+**Built:** Backpressure now limits normal claims only.
+- **Loop** (`worker/loop.ts`):
+  - When the gate has room for a whole batch, one claim as before.
+  - Otherwise a high-only claim first, bounded by the in-flight cap but not by gate room.
+  - Then a normal claim up to the room the falls left.
+- **Claim:** `core/deliveries.ts` `claim(…, highOnly)` adds `AND d.priority >= $3`.
+- **Spec:** one sentence in "Worker loop" step 2, at your request.
+- **Tests:** `npm test` 73 unit (4 new loop tests, including "a full gate queue of normal sends doesn't stop a high claim"). `npm run test:integration` 46 (1 new: a highOnly claim takes falls only).
+
+**Decisions:**
+- **Two claims only when backpressure binds.** With room for a whole batch, the single claim already takes falls first (`ORDER BY priority DESC`) and nothing holds them back, so the common case costs no extra query.
+- **`priority >= $3` rather than `NOT $3 OR priority > 0`.** The range is on the claim index's leading column, so it stays an index condition whatever plan Postgres picks. `EXPLAIN` shows `Index Cond: ((priority >= '1'::smallint) AND …)` on `deliveries_claim_idx`.
+- **The normal claim reads `room()` after the falls have started.** Starting is synchronous, so the falls already sit in the gate queue and the normals get only what is left. A negative room skips the normal claim.
+- **Falls still respect `MAX_IN_FLIGHT`.** The cap is the scenario's subject, and the spec's slot wait (about 40 ms at cap 50) is the expected cost.
+
+**Rejected:**
+- **One statement with a high CTE and a normal CTE whose LIMIT depends on the high count.** It works, but the spec's claim statement would change shape; the filter keeps it.
+- **Reserving a few gate slots or queue places for falls only.** You asked for "always claimed, front of the queue", and the priority gate already puts them in front.
+
+**Reviewer:** PASS. No BROKEN or at-risk items.
+- It checked that the high-only claim keeps every claim guarantee (ready lane heads, lease, attempts, the `claimed` row in the same statement), that the in-flight cap holds across both claims, and that I18 is unchanged.
+- **Lease safety for falls waiting past their lease at the gate**, three cases:
+  - the sweeper wins: the late mark matches nothing
+  - the row was claimed again: attempts differ, so the mark matches nothing
+  - the mark wins: it restarts the lease, and the sweeper's guard skips the row
+- **It noted three comments now overstated the backpressure bound.** Falls claimed later can still push an admitted normal waiter past its lease, which costs a resend, not a duplicate. I fixed `maxGateQueue`'s comment in `core/gate.ts` and `room`'s in `worker/loop.ts`. The spec's step 2 still reads "as many rows as the gate can still start within the lease", now qualified by the new sentence to normal rows. I didn't add a second spec sentence beyond the one you asked for.
+
+**Measured:** `npm run priority`, worker in Docker, cap 50 (RESULTS.md):
+- **PASS:** high p95 **3900 ms** for other users and **4071 ms** for flooded users (WI-06 final: 7546 and 7275 ms).
+- Falls' time from notify to first claim: avg 69 ms, p95 172 ms. In the WI-06 miss, the slow falls averaged 1835 ms.
+- 0 lease recoveries, 0 `send_dropped`. Overtakes 97 of 97.
+- **Caveat:** no connect stall fell in the 52 s injection window this time (the first came about 93 s in). So the pass shows falls are no longer held back at the claim, but not that 5 s holds while their own connects stall. One run.
+- **Mutation check:** removing the high-only claim fails 3 of the new loop tests.
+  - **My mistake:** under that mutation the suite hung for about 14 minutes. A failed assertion skipped `loop.stop()`, and the 10 s poll timer kept rescheduling. The new loop tests now stop their loop in `t.after`.
+- **For reference, not the target:** falls' notify → *arrival* at the gateway (first 202's `received_at` in `/_stats`): p95 178 ms for other users and 1427 ms for flooded users. The gateway stamps arrival before its 0–4 s sleep (`mock_gateway/server.py:139`, `:180`). So notify → `sent`, which the work item measures, counts each delivery up to 4 s later than the gateway records it. Host and Postgres clocks are compared directly here; skew is unmeasured.
+
+**Unsure / follow-up:**
+- **5 s for falls during a connect stall is untested.** A fall whose own connect hangs costs 2 s plus the ≥1 s timeout wait (I11). Per your instruction I'm not chasing the Docker stall.
+- **Falls can now queue at the gate without bound** (up to the in-flight cap). During a long stall with many falls, falls deep in the queue can outlive their lease and churn: safe, but slower. A run that injects falls during a stall would show it.
+- **Which latency the grader measures** (arrival vs 202 received) decides how far the normal-event p95 is from 5 s. See the spec's "Where the time goes" assumption; WI-07's verifier measures arrival.
+- **Per-device lanes** (spec "Next") are the main remaining latency lever for normal events. That's a design change for you to decide.
+
+**Me:**
