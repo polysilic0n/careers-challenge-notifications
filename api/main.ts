@@ -1,6 +1,7 @@
 import { loadConfig } from "../core/config.js";
 import { createPool, ping } from "../core/db.js";
 import { errFields, log } from "../core/log.js";
+import { ingest } from "../core/ingest.js";
 import { migrate } from "../core/migrate.js";
 import { createApp } from "./app.js";
 
@@ -10,7 +11,10 @@ async function main(): Promise<void> {
 
   await migrate(pool);
 
-  const app = createApp({ checkDb: () => ping(pool) });
+  const app = createApp({
+    checkDb: () => ping(pool),
+    ingest: (n) => ingest(pool, n, { autoProvision: config.autoProvisionDevices }),
+  });
   const server = app.listen(config.port, () => log("info", "api listening", { port: config.port }));
 
   const shutdown = (signal: string) => {

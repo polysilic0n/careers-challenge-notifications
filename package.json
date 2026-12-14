@@ -11,7 +11,8 @@
     "build": "tsc -p tsconfig.json",
     "start:api": "node dist/api/main.js",
     "start:worker": "node dist/worker/main.js",
-    "test": "npm run build --silent && node --test 'dist/test/**/*.test.js'"
+    "test": "npm run build --silent && node --test 'dist/test/**/*.test.js'",
+    "test:integration": "npm run build --silent && node --test --test-concurrency=1 'dist/test-integration/**/*.test.js'"
   },
   "dependencies": {
     "express": "^5.1.0",

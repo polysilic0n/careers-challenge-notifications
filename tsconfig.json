@@ -12,5 +12,5 @@
     "sourceMap": true,
     "types": ["node"]
   },
-  "include": ["core", "api", "worker", "verify", "test"]
+  "include": ["core", "api", "worker", "verify", "test", "test-integration"]
 }
