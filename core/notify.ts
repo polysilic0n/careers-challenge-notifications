@@ -64,12 +64,14 @@ export function payloadHash(n: Notify): string {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-/** 1–3 deterministic stand-in tokens for a user who never had a device row (I5). */
+/**
+ * 1–3 deterministic stand-in tokens `auto:<user_id>:<n>` for a user who never had a device row (I5).
+ * The count comes from a hash of the user id; the token embeds the id itself, so two users never share one
+ * (`n` is a single digit, so everything before the last ':' is the user id).
+ */
 export function autoTokens(userId: string): string[] {
-  const h = createHash("sha256").update(userId).digest();
-  const count = 1 + (h[0]! % 3);
-  const prefix = h.subarray(1, 9).toString("hex");
-  return Array.from({ length: count }, (_, i) => `auto_${prefix}_${i + 1}`);
+  const count = 1 + (createHash("sha256").update(userId).digest()[0]! % 3);
+  return Array.from({ length: count }, (_, i) => `auto:${userId}:${i + 1}`);
 }
 
 export function priorityValue(p: Notify["priority"]): number {

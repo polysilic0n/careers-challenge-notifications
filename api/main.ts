@@ -1,6 +1,7 @@
 import { loadConfig } from "../core/config.js";
 import { createPool, ping } from "../core/db.js";
 import { errFields, log } from "../core/log.js";
+import { deleteDevice, registerDevice } from "../core/devices.js";
 import { ingest } from "../core/ingest.js";
 import { migrate } from "../core/migrate.js";
 import { createApp } from "./app.js";
@@ -14,6 +15,8 @@ async function main(): Promise<void> {
   const app = createApp({
     checkDb: () => ping(pool),
     ingest: (n) => ingest(pool, n, { autoProvision: config.autoProvisionDevices }),
+    registerDevice: (d) => registerDevice(pool, d),
+    deleteDevice: (token) => deleteDevice(pool, token),
   });
   const server = app.listen(config.port, () => log("info", "api listening", { port: config.port }));
 

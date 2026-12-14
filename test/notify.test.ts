@@ -60,3 +60,17 @@ test("autoTokens: deterministic, 1–3 per user, distinct across users", () => {
   for (let i = 0; i < 200; i++) total += autoTokens(`user_${i}`).length;
   assert.equal(all.size, total);
 });
+
+test("autoTokens: auto:<user_id>:<n>, and ids containing ':' still never share a token", () => {
+  const t = autoTokens("user_42");
+  assert.deepEqual(t, Array.from({ length: t.length }, (_, i) => `auto:user_42:${i + 1}`));
+  const users = ["a", "a:1", "a:2", "a:1:1", ":", "", "auto:a:1"];
+  const seen = new Map<string, string>();
+  for (const u of users) {
+    for (const tok of autoTokens(u)) {
+      assert.equal(seen.get(tok), undefined, `${tok} shared by ${seen.get(tok)} and ${u}`);
+      seen.set(tok, u);
+      assert.equal(tok.slice("auto:".length, tok.lastIndexOf(":")), u);
+    }
+  }
+});

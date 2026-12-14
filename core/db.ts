@@ -17,3 +17,29 @@ export function createPool(config: Config, applicationName: string): pg.Pool {
 export async function ping(pool: pg.Pool): Promise<void> {
   await pool.query("SELECT 1");
 }
+
+/**
+ * Runs `fn` in one transaction on a pooled client. Resolves only after COMMIT succeeds (I1); on any error
+ * rolls back and rethrows. A client whose ROLLBACK fails is destroyed, not returned to the pool.
+ */
+export async function withTx<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  let releaseErr: Error | undefined;
+  try {
+    await client.query("BEGIN");
+    try {
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackErr) {
+        releaseErr = rollbackErr as Error;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(releaseErr);
+  }
+}

@@ -62,7 +62,7 @@ test("I1: a failing COMMIT gives 503 and leaves no rows", async () => {
       a[0] === "COMMIT" ? Promise.reject(new Error("simulated commit failure")) : realQuery(...a);
     return client;
   };
-  const server = createApp({ checkDb: async () => {}, ingest: (n) => ingest(failing, n, on) }).listen(0);
+  const server = createApp({ checkDb: async () => {}, ingest: (n) => ingest(failing, n, on), registerDevice: async () => { throw new Error("unused"); }, deleteDevice: async () => { throw new Error("unused"); } }).listen(0);
   await new Promise<void>((r) => server.once("listening", r));
   try {
     const { port } = server.address() as AddressInfo;

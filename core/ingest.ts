@@ -1,4 +1,6 @@
 import type pg from "pg";
+import { withTx } from "./db.js";
+import { OPEN_STATUSES } from "./lanes.js";
 import { log } from "./log.js";
 import { autoTokens, payloadHash, priorityValue, type Notify } from "./notify.js";
 
@@ -11,34 +13,13 @@ export interface IngestOptions {
   autoProvision: boolean;
 }
 
-const OPEN_STATUSES = ["queued", "retry_wait", "in_flight"];
-
 /**
  * Commits the event and its deliveries in one transaction (spec "Ingest flow").
  * Resolves only after COMMIT succeeds; throws on any database error, so the caller never acks
  * uncommitted work (I1).
  */
 export async function ingest(pool: pg.Pool, n: Notify, opts: IngestOptions): Promise<IngestResult> {
-  const client = await pool.connect();
-  let releaseErr: Error | undefined;
-  try {
-    await client.query("BEGIN");
-    try {
-      const result = await ingestInTx(client, n, opts);
-      await client.query("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (rollbackErr) {
-        // The connection is likely broken; destroy it instead of returning it to the pool.
-        releaseErr = rollbackErr as Error;
-      }
-      throw err;
-    }
-  } finally {
-    client.release(releaseErr);
-  }
+  return withTx(pool, (client) => ingestInTx(client, n, opts));
 }
 
 async function ingestInTx(client: pg.PoolClient, n: Notify, opts: IngestOptions): Promise<IngestResult> {
@@ -86,13 +67,16 @@ async function ingestInTx(client: pg.PoolClient, n: Notify, opts: IngestOptions)
   );
   let tokens = devices.rows.filter((d) => d.invalidated_at === null).map((d) => d.token);
   if (devices.rowCount === 0 && opts.autoProvision) {
-    tokens = autoTokens(userId);
-    await client.query(
+    // Fan out only to the tokens this insert created: a stand-in someone already registered via
+    // POST /devices belongs to that caller's user, not this one.
+    const created = await client.query<{ token: string }>(
       `INSERT INTO devices (token, user_id, platform)
        SELECT t, $2, 'auto' FROM unnest($1::text[]) AS t
-       ON CONFLICT (token) DO NOTHING`,
-      [tokens, userId],
+       ON CONFLICT (token) DO NOTHING
+       RETURNING token`,
+      [autoTokens(userId), userId],
     );
+    tokens = created.rows.map((r) => r.token);
   }
 
   // I6/I8: the new rows head their lane only if the lane (user + priority) has nothing open.

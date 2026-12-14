@@ -122,7 +122,7 @@ The partial indexes stay small because finished rows drop out of them.
 2. `BEGIN`.
 3. Insert into `events` with `ON CONFLICT (event_id) DO NOTHING`. If nothing was inserted, this is a retry. Compare `payload_hash`, commit, and return 202 `{status: "duplicate"}`, or 409 if the payload differs. The harness fires duplicates concurrently, so this must be the constraint, not a check-then-insert.
 4. Upsert `user_lanes` and take `next_seq` with `RETURNING`. The row lock makes two simultaneous notifies for one user take sequence numbers in commit order.
-5. Read the user's active devices. If the user has never had a device row and `AUTO_PROVISION_DEVICES` is on, create 1–3 deterministic tokens from a hash of the user id. A user whose devices all expired gets no stand-ins: log `no_devices` and fan out to none.
+5. Read the user's active devices. If the user has never had a device row and `AUTO_PROVISION_DEVICES` is on, create 1–3 deterministic tokens `auto:<user_id>:<n>`, the count taken from a hash of the user id; the token embeds the id, so two users never share one. Fan out only to the tokens this insert created: a stand-in someone already registered belongs to that caller's user. A user whose devices all expired gets no stand-ins: log `no_devices` and fan out to none.
 6. Insert one `deliveries` row per token: that `seq`, `priority`, `status = queued`.
 
    Mark the new rows `ready = true` only when the user has no open delivery of the same priority. The `user_lanes` row lock from step 4 makes that check safe, because every path that finishes a delivery takes the same lock before it promotes.
@@ -131,7 +131,7 @@ The partial indexes stay small because finished rows drop out of them.
 
 If Postgres is unavailable, return 503 and never a 2xx; the caller retries and step 3 makes that safe. Fan-out is a snapshot: a device registered later gets only later events.
 
-**Devices.** `POST /devices` upserts a token, bumps registered\_at and clears `invalidated_at` (an app can re-register a refreshed token). `DELETE /devices/{token}` sets `invalidated_at` and, in the same transaction, marks that token's open deliveries `cancelled`.
+**Devices.** `POST /devices` upserts a token, bumps registered\_at and clears `invalidated_at` (an app can re-register a refreshed token). `DELETE /devices/{token}` sets `invalidated_at` and, in the same transaction, marks that token's open deliveries `cancelled`. A token never changes owner, even after it is invalidated: `POST /devices` with a token registered to another user returns 409. Moving it would leave the old owner with no device row, and step 5 would then auto-provision them.
 
 ## Delivery flow
 
