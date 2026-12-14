@@ -55,6 +55,41 @@ export async function registerDevice(pool: pg.Pool, d: DeviceRegistration): Prom
 
 export type DeleteResult = { kind: "not_found" } | { kind: "invalidated"; cancelled: number };
 
+export interface CancelledRow {
+  id: string;
+  event_id: string;
+  priority: number;
+}
+
+/**
+ * Cancels every open delivery of the token, writing one `cancelled` event_log row each in the same
+ * statement (I16). Used by DELETE /devices and by a 410 (I13). Caller must hold the owner's lane lock and
+ * then promote each returned priority's lane (I7).
+ * A worker still sending a cancelled row can't reopen it: its failure write needs status = 'in_flight',
+ * and a 202 closes only open rows (I10, I15).
+ */
+export async function cancelTokenRows(
+  client: pg.PoolClient,
+  token: string,
+  userId: string,
+  reason: string,
+): Promise<CancelledRow[]> {
+  const res = await client.query<CancelledRow>(
+    `WITH c AS (
+       UPDATE deliveries SET status = 'cancelled'
+       WHERE device_token = $1 AND user_id = $2 AND status = ANY($3::text[])
+       RETURNING id, event_id, priority
+     ), logged AS (
+       INSERT INTO event_log (event_id, delivery_id, kind, detail)
+       SELECT event_id, id, 'cancelled', jsonb_build_object('reason', $4::text, 'device_token', $1::text)
+       FROM c
+     )
+     SELECT id, event_id, priority FROM c`,
+    [token, userId, OPEN_STATUSES, reason],
+  );
+  return res.rows;
+}
+
 /**
  * Invalidates the token and, in the same transaction, cancels its open deliveries, writing one `cancelled`
  * event_log row per delivery (I16), then promotes each lane where the cancel finished the head (I7).
@@ -72,28 +107,14 @@ export async function deleteDevice(pool: pg.Pool, token: string): Promise<Delete
     // Repeated DELETEs keep the first timestamp.
     await client.query("UPDATE devices SET invalidated_at = COALESCE(invalidated_at, now()) WHERE token = $1", [token]);
 
-    // A worker still sending a cancelled row can't reopen it: its failure write needs status = 'in_flight',
-    // and a 202 closes only in_flight or retry_wait rows (I10, I15).
-    const cancelled = await client.query<{ id: string; event_id: string; priority: number }>(
-      `WITH c AS (
-         UPDATE deliveries SET status = 'cancelled'
-         WHERE device_token = $1 AND user_id = $2 AND status = ANY($3::text[])
-         RETURNING id, event_id, priority
-       ), logged AS (
-         INSERT INTO event_log (event_id, delivery_id, kind, detail)
-         SELECT event_id, id, 'cancelled', jsonb_build_object('reason', 'device_deleted', 'device_token', $1::text)
-         FROM c
-       )
-       SELECT id, event_id, priority FROM c`,
-      [token, userId, OPEN_STATUSES],
-    );
+    const cancelled = await cancelTokenRows(client, token, userId, "device_deleted");
 
     const promoted: { event_id: string; priority: number }[] = [];
-    for (const priority of new Set(cancelled.rows.map((r) => r.priority))) {
+    for (const priority of new Set(cancelled.map((r) => r.priority))) {
       const eventId = await promoteLane(client, userId, priority);
       if (eventId) promoted.push({ event_id: eventId, priority });
     }
-    return { userId, cancelled: cancelled.rows, promoted };
+    return { userId, cancelled, promoted };
   });
 
   if (done === null) return { kind: "not_found" };

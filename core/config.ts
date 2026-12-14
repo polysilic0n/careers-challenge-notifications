@@ -35,12 +35,22 @@ function parseUrl(name: string, raw: string | undefined, fallback: string): stri
   return v;
 }
 
+/**
+ * The gateway client speaks plain http only. `host:9000` with no scheme parses as a URL with protocol
+ * `host:`, and https would make every request fail to build, so both fail here, at start.
+ */
+function parseHttpUrl(name: string, raw: string | undefined, fallback: string): string {
+  const v = parseUrl(name, raw, fallback);
+  if (new URL(v).protocol !== "http:") throw new Error(`${name} must be an http:// URL, got ${JSON.stringify(v)}`);
+  return v;
+}
+
 /** Reads and validates configuration. Throws on a bad value so the process fails at start, not mid-run. */
 export function loadConfig(env: Env = process.env): Config {
   return {
     databaseUrl: parseUrl("DATABASE_URL", env.DATABASE_URL, "postgres://postgres:postgres@localhost:5432/postgres"),
     port: parseInt10("PORT", env.PORT, 8080, 1, 65535),
-    gatewayUrl: parseUrl("GATEWAY_URL", env.GATEWAY_URL, "http://localhost:9000"),
+    gatewayUrl: parseHttpUrl("GATEWAY_URL", env.GATEWAY_URL, "http://localhost:9000"),
     callbackUrl: parseUrl("CALLBACK_URL", env.CALLBACK_URL, "http://localhost:8080/callbacks/gateway"),
     autoProvisionDevices: parseBool("AUTO_PROVISION_DEVICES", env.AUTO_PROVISION_DEVICES, false),
     pgPoolMax: parseInt10("PG_POOL_MAX", env.PG_POOL_MAX, 10, 1, 1000),

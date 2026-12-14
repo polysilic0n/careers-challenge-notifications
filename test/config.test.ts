@@ -25,4 +25,8 @@ test("rejects bad values instead of guessing", () => {
   assert.throws(() => loadConfig({ PORT: "70000" }), /PORT/);
   assert.throws(() => loadConfig({ AUTO_PROVISION_DEVICES: "maybe" }), /AUTO_PROVISION_DEVICES/);
   assert.throws(() => loadConfig({ GATEWAY_URL: "not a url" }), /GATEWAY_URL/);
+  // Each parses as a URL, but the gateway client couldn't send a single request with it.
+  for (const g of ["localhost:9000", "host.docker.internal:9000", "https://gw:9000", "ftp://gw"]) {
+    assert.throws(() => loadConfig({ GATEWAY_URL: g }), /GATEWAY_URL must be an http/, g);
+  }
 });
