@@ -114,3 +114,36 @@ markdown
 - After a host reboot or `make reset` (WI-07), `docker compose up` re-runs migrations on an empty volume. Nothing has tested a migration failing halfway.
 
 **Me:**
+
+## WI-02: Ingest · 2026-12-13 · 94917a4
+
+**Built:** `POST /notify`: `core/notify.ts` (validation, payload hash, deterministic auto tokens, all pure) and `core/ingest.ts`, which runs one transaction: event insert with `ON CONFLICT`, lane upsert for `seq`, device read and auto-provisioning, ready check, deliveries, and `event_log`. Then COMMIT. The route returns 202, a duplicate 202, 409, 400 or 503. `npm test` is 13 unit tests with no database. `npm run test:integration` is 6 Postgres tests against a throwaway `notify_test` database. Compose publishes Postgres on `127.0.0.1:5433`.
+
+**Decisions:**
+- `npm test` vs the work item: WI-02's Done-when says `npm test` covers I1–I5. The user wanted `npm test` to need no database or gateway (the Stop hook runs it), so the Postgres half lives in `npm run test:integration`. In `npm test`, I1 is covered by injecting `ingest` into `createApp`: one test shows no response until the fake commit resolves, another shows 503 when it rejects.
+- Every database error on `/notify` returns 503, not only connection errors. The route never returns a 2xx without a commit, and a retry is safe because of I2. Errors are logged at error level with their pg code, so a real bug still shows.
+- The duplicate path writes a `duplicate_notify` `event_log` row with `payload_mismatch` before committing, so the timeline shows retries and 409s too.
+- Auto tokens: count `1 + sha256(user)[0] % 3`, token `auto_<16 hex>_<i>`, platform `auto`. The README says the harness has 1–3 devices per user.
+- The deliveries insert has no `ON CONFLICT`. A conflict there would be a bug and should fail the transaction loudly.
+- `seq` starts at 1 (`INSERT … VALUES ($u, 2) … RETURNING next_seq - 1`).
+- The DB tests drop and recreate `notify_test` on each run and `TRUNCATE` between tests. The storm's data in the `postgres` database is never touched.
+
+**Rejected:**
+- Normalizing `occurred_at` before hashing, a 200-char id cap, and a "pool on a dead port" DB test. I proposed them and cut them when the user asked whether the plan was overcomplicated. The harness resends byte-identical bodies, the 64 kb body limit bounds size, and the injected-ingest unit test already covers "database down → 503". Consequence, flagged by the reviewer: `…Z` and `…+00:00` for the same instant are a 409.
+- Classifying pg errors into 503 vs 500. More code for no gain in I1.
+- Running DB tests inside a container instead of publishing a port. The image has no dev dependencies or tests.
+
+**Reviewer:** PASS WITH RISKS. I1–I4, I6, I8, I16 HOLD; I5 HOLDS in this diff. Nothing BROKEN, so no fix. The risks are requirements for later items:
+- (1) A `POST /devices` racing a user's first notify could leave the user with both stand-in tokens and a real one. WI-03 must take the user's `user_lanes` lock before inserting a device.
+- (2) A 410 or `DELETE /devices` committing between ingest's device read and its deliveries insert could leave a new delivery to an invalidated token. WI-03 and WI-05 must take the lane lock before their cancel UPDATE, which I7 already requires.
+- (3) A 64-bit prefix collision in `autoTokens` would fan out to another user's token. Negligible. Fanning out only to `RETURNING token` would close it.
+
+**Measured:** `npm test` → 13 pass. `npm run test:integration` → 6 pass, after one failing first run. The bug was in the test: `count(*)` over `GROUP BY … HAVING` returns no row, not 0, so I wrapped it in a subquery. Dedup storm (Done-when, exact commands) → `300 202`, `events` count 100, 0 duplicate (event, token) pairs, seq 1..10 in every user's lane, ready rows only for each lane's head event, 0 api error logs. Recorded in RESULTS.md.
+
+**Unsure / follow-up:**
+- The pool (max 10, `connectionTimeoutMillis: 2000`) handled 300 concurrent requests. The harness's bursts at 10,000 events haven't been tried. A request that waits over 2 s for a client gets a 503 (safe, but it costs a caller retry).
+- A COMMIT that succeeds on the server but whose reply is lost gives 503. The caller's retry then gets a duplicate 202, which is correct, but the first ack is lost.
+- `ready` was checked against open rows only by setting rows to `sent` by hand. Promotion (I7) arrives in WI-04, and the spec's race test ("concurrent ingest and finishes never leave a lane with open deliveries but none ready") belongs there.
+- No ingest latency measured yet. WI-08's metrics will show it.
+
+**Me:**
