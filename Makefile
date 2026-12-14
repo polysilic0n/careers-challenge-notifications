@@ -44,3 +44,15 @@ reset:
 
 health:
 	curl -s $(GATEWAY_URL)/_health; echo
+
+# Service lifecycle (WI-01). Teton's targets above are unchanged.
+.PHONY: service kill-service restart-service
+
+service:
+	docker compose up -d --build
+
+kill-service:
+	docker compose kill -s SIGKILL api worker
+
+restart-service:
+	docker compose up -d api worker

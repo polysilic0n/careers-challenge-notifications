@@ -1,0 +1,28 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { loadConfig } from "../core/config.js";
+
+test("defaults: port 8080, auto-provision off", () => {
+  const c = loadConfig({});
+  assert.equal(c.port, 8080);
+  assert.equal(c.autoProvisionDevices, false);
+  assert.equal(c.callbackUrl, "http://localhost:8080/callbacks/gateway");
+});
+
+test("reads compose-style values", () => {
+  const c = loadConfig({
+    PORT: "8080",
+    AUTO_PROVISION_DEVICES: "true",
+    GATEWAY_URL: "http://host.docker.internal:9000",
+    DATABASE_URL: "postgres://postgres:postgres@postgres:5432/postgres",
+  });
+  assert.equal(c.autoProvisionDevices, true);
+  assert.equal(c.gatewayUrl, "http://host.docker.internal:9000");
+});
+
+test("rejects bad values instead of guessing", () => {
+  assert.throws(() => loadConfig({ PORT: "80a" }), /PORT/);
+  assert.throws(() => loadConfig({ PORT: "70000" }), /PORT/);
+  assert.throws(() => loadConfig({ AUTO_PROVISION_DEVICES: "maybe" }), /AUTO_PROVISION_DEVICES/);
+  assert.throws(() => loadConfig({ GATEWAY_URL: "not a url" }), /GATEWAY_URL/);
+});

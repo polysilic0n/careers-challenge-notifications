@@ -1,0 +1,62 @@
+x-app: &app
+  build: .
+  init: true
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  # No restart policy: after `make kill-service` the containers stay exited until `make restart-service`.
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres
+  GATEWAY_URL: http://host.docker.internal:9000
+  # The gateway runs on the host, so it calls the API on its published port.
+  CALLBACK_URL: http://localhost:8080/callbacks/gateway
+  # The harness never calls POST /devices.
+  AUTO_PROVISION_DEVICES: "true"
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *app
+    command: ["node", "dist/api/main.js"]
+    environment:
+      <<: *app-env
+      PORT: "8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 1s
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker/main.js"]
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # The API runs migrations and must be up first, so callbacks after a crash reach it before leases expire.
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:

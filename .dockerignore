@@ -1,0 +1,10 @@
+node_modules
+dist
+.git
+.claude
+docs
+eval
+load_harness
+mock_gateway
+example_solution
+*.md
