@@ -183,3 +183,62 @@ markdown
 - The lane-lock upsert writes a new `user_lanes` row version on every DELETE. Negligible at this scale.
 
 **Me:**
+
+## WI-04: Worker core · 2026-12-13 · 20b033c
+
+**Built:** The worker claims ready deliveries, sends them to the gateway and records each outcome.
+- `core/deliveries.ts`: the spec's claim statement unchanged inside a CTE that also writes `claimed`; a guarded `extendLease`; `recordOutcome`, which in one transaction takes the lane lock, writes `attempt`, makes the guarded status write with its event_log row, handles a 410, and promotes through `core/lanes.ts`.
+- `core/gateway.ts`: an `node:http` client with the 4-slot connection gate (`core/gate.ts`), a 2 s connect timeout and a 5 s timeout from `finish`.
+- `core/outcome.ts`: the outcome table, back-off and Retry-After.
+- `core/notifier.ts`: at most one `NOTIFY deliveries_ready` per 10 ms, called from the API after commit.
+- `worker/`: the claim loop (`loop.ts`), the send task (`send.ts`) and the LISTEN connection with reconnect (`listen.ts`).
+- The token-cancel CTE moved from `deleteDevice` into a shared `cancelTokenRows`.
+- Tests: `npm test` 50 unit tests, no database or gateway. `npm run test:integration` 27, 11 of them new worker tests.
+
+**Decisions:**
+- **429 and attempts.** A 429 still adds 1 to `attempts`, because the claim does that. Decrementing it afterwards would let a stale worker's guarded write match the next claim (I10). So "not counted toward escalation" means: no back-off formula, its own `rate_limited` event_log kind, and escalation stays time-based (spec: open longer than 60 s).
+- **Clock for I13.** A 410 invalidates the token only where `registered_at <= claimed_at`, both on Postgres's clock. A re-registration between the claim and the send keeps the token; its next send gets the 410 again.
+- **A 202 closes only `in_flight` rows**, guarded on id but not on attempts. Closing `retry_wait` rows is WI-05's job, as the work item says.
+- **The `attempt` row is written even when the guard matches nothing.** It records what the gateway said, not a status change. The timeline then shows a late 202 that arrived after a DELETE.
+- **Lease extension (user's addition 1).** If the gate grants a slot more than 500 ms after the claim, the worker first runs `UPDATE … lease_until = now() + 8 s WHERE id AND attempts AND status = 'in_flight'`. If that matches nothing, or errors, the send is dropped and logged. The claim time is read *before* the claim query, so claim latency counts toward the 500 ms. The spec's "leases run 8 s from the claim" (crash section) now reads "8 s from the claim or its last extension (extended when a send waited more than 500 ms at the connection gate)", changed at the user's request after review, in the code commit, citing the tests below. WI-05's sweeper must keep `status = 'in_flight' AND lease_until < now()` so it serialises with the extension.
+- **Each gate slot is released exactly once (user's addition 2).** The release function is idempotent, and every exit path calls it: connect, connect error, connect timeout, `beforeConnect` saying no or throwing, a throw while building the request, and the response.
+- **`callback_url` comes from `config.callbackUrl` (user's addition 3)**, which already defaulted to `http://localhost:8080/callbacks/gateway`. Its value is logged when the worker starts.
+- **`node:http` with `agent: false`, not `fetch`.** The gate and both timeouts need to know when the socket connects and when the request has been written (`finish`).
+- **Happy eyeballs.** `host.docker.internal` resolves to an IPv4 and an IPv6 address, and Node 22 gives each address only 250 ms (`autoSelectFamilyAttemptTimeout`). That ended 6 connects with ETIMEDOUT at about 250 ms, well short of our 2 s (I11). Setting the attempt timeout to the connect timeout makes our 2 s timer the only one that applies. The test with a two-address lookup fails with the limit at 250 and passes with the fix.
+- **Statuses a gateway shouldn't send (1xx, 3xx, 6xx+) and `invalid_request` retry.** I12 says only 410 and other 4xx stop retries. `GATEWAY_URL` must now be `http://` or the process fails at start.
+- **The collapse id goes in the body (`collapse_id`) and in the `apns-collapse-id` header,** percent-encoded. Ordinary ids are unchanged; ids with characters Node rejects in a header no longer throw.
+- **A failing outcome write is retried 5 times over about 3 s,** which the guards make safe. After that the row stays `in_flight` for the WI-05 sweeper.
+- **The 202 path, the failure path and the claim path are separate SQL statements,** not one generic UPDATE. Each guard can then be read on its own.
+
+**Rejected:**
+- `fetch`/undici: it gives no connect event, so the gate and the "5 s from written" timeout can't be built on it.
+- Applying a stale 410 (guard matched nothing) to the token anyway, as "a fact about the token". My first version did. My own integration test caught it cancelling the in-flight row of a newer claim, and the I10 text says zero rows matched means nothing else happens. Now the token is touched only when the guarded expire write applies.
+- `invalid_request` → `dead` (my fix for the reviewer's first finding). The second pass showed that a scheme-less or https `GATEWAY_URL` would then kill every alert on its first attempt. It retries now, and bad URLs fail at start.
+- A leading-edge notifier (NOTIFY at once, then suppress for 10 ms). A trailing 10 ms timer is simpler and fits "within about 10 ms".
+- Decrementing `attempts` on a 429 (see Decisions).
+
+**Reviewer:**
+- **Pass 1: BLOCK.** BROKEN I18: `apns-collapse-id` carried the raw `event_id`, and Node throws synchronously (`ERR_INVALID_CHAR`) on characters such as CJK. That happened inside the Promise executor, so the gate slot leaked. A poison event would leak one slot per attempt and, from WI-05 on, freeze the worker after 4 attempts. I reproduced it: the push rejected and `inUse` stayed at 1. Fix: percent-encode the header, and catch any synchronous throw as `invalid_request`, which releases the slot. Also taken from its at-risk list: 1xx/3xx/6xx retry (I12), the claim time read before the query, and a wrong comment about record retries versus the lease.
+- **Pass 2: BLOCK.** BROKEN I12: my `invalid_request` → `dead` (see Rejected). Fix: retry plus an error-level log; `GATEWAY_URL` must be `http:`; the header is built inside the `try` (a lone surrogate in `encodeURIComponent` would also have thrown before it). Pass 2 also saw one failure in the unchanged `test/devices-route.test.ts` (120 s hang, "other side closed"). It passed 4/4 when run alone, and the full suite passed 50/50 three times in a row here. It probably ran while my image build and smoke run were loading the machine.
+- **Pass 3: PASS.** No BROKEN or at-risk items. Lock order checked: `recordOutcome` and `deleteDevice` both take the lane lock first, and the claim takes none, so there is no cycle.
+
+**Measured:** `make smoke` at default gateway settings, five runs, all in RESULTS.md.
+- The first run was invalid: `docker compose up` started the new worker before my TRUNCATE, and it sent leftover WI-02 storm rows.
+- From then on: stop the worker, TRUNCATE, gateway `_reset`, start the worker.
+- **Final run:** scorecard `duplicate_pairs 0`, delivery_rate 99.02% (303/306); after drain, open rows 0 and the strict ordering query returns 0 rows.
+  - Gateway `/_stats`: 340 pairs; every one except 3 (all 410) got exactly one 202, and none got two. Attempts: 363 ours, 363 gateway.
+  - notify→sent p95: normal 9.9 s, high 5.2 s. Connect time averaged 2 ms, max 6 ms.
+- In every run, the eval's figure below 99% came from 410 pairs (`run.py` counts them as undelivered) plus pairs still in flight at its 5 s `/_stats` read. None was lost.
+- Mutation checks:
+  - The happy-eyeballs test fails with the old 250 ms limit.
+  - The stale-410 integration test failed on the first version.
+
+**Unsure / follow-up:**
+- Until WI-05 nothing reclaims a row left `in_flight`. Such a row blocks its whole lane. That happens on worker shutdown or kill, `send_dropped`, or `outcome_not_recorded`. None fired in the measured runs.
+- The worker's pool is 10 connections, and up to 1,500 sends can finish at once, each with a short transaction. With `connectionTimeoutMillis: 2000`, a burst could time out outcome writes; they would be retried, then stranded. Smoke never came close. Burst (WI-06/09) will show it.
+- No `EXPLAIN ANALYZE` of the claim with 10,000 queued rows yet (spec asks for it).
+- Normal p95 is about 10 s at smoke, in line with the spec's simulated "about 12 s", so a lane finishes about one event every 2 s. High p95 was 4.3–6.1 s across runs, above 5 s in three of the four valid runs. That is with the gate still first-come-first-served, before WI-06.
+- If `invalid_request` ever fires, it blocks its lane forever with error logs; I12 requires that instead of a drop. The reviewer found no per-row trigger left.
+- The ETIMEDOUT diagnosis rests on the 250 ms latencies, the two resolved addresses and the mutation test. I didn't capture why the IPv4 connect through Docker Desktop sometimes takes over 250 ms when the successful connects average 2 ms.
+
+**Me:**
