@@ -301,3 +301,100 @@ markdown
 - The kill run and both controls were measured before the claim moved to the CTE form, and I didn't re-run them. The integration tests pass on the new form, but I have no load measurement of it.
 
 **Me:**
+
+## WI-06: Priority (plus the WI-05 gate churn) · 2026-12-13 · uncommitted (on d9a43ca)
+
+**Built:** Diagnosed the connect hangs, added gate backpressure and wire marking for attempts, and did WI-06 itself.
+- **Diagnosis:** two baselines on unchanged code, worker in Docker vs on the host.
+- **Backpressure:** `worker/loop.ts` `room()`, `core/gate.ts` `maxGateQueue` and `onRelease`. The worker claims at most 12 − (gate waiters) rows; none at 0.
+- **Wire mark:** `core/deliveries.ts` `markOnWire` replaces `extendLease`. Migration `002_wire_attempt.sql` adds `wire_attempt`. The sweeper writes `ambiguous_resend` only when `wire_attempt = attempts`.
+- **Priority gate:** two FIFO queues, high served first. `push` passes the message priority.
+- **`MAX_IN_FLIGHT`:** read in `core/config.ts`, default 1500, passed through by `docker-compose.yml`.
+- **Priority scenario:** `verify/priority.ts`, run with `npm run priority`.
+- **Spec:** two sentences, approved in the plan. "Worker loop" step 2 gets the backpressure rule. "Callback missing" now says `ambiguous_resend` covers only recoveries of attempts that may have reached the gateway. Both cite the WI-05 kill run and the diagnosis rows in RESULTS.md (752 `send_dropped`, each logged as `ambiguous_resend`, none on the wire).
+- **Tests:** `npm test` 70 unit, no database or gateway. `npm run test:integration` 45, 3 of them new.
+
+**Decisions:**
+- **Where the hangs come from.**
+  - Worker in Docker: 122 connect timeouts, in windows where all 4 slots sat in 2 s connects.
+  - Worker on the host, same gateway and similar socket load: 0 timeouts, max connect 10 ms.
+  - So the hangs come from Docker Desktop's `host.docker.internal` forwarding, not from `mock_gateway/server.py`. The cause itself is not fixed. See Unsure.
+- **The gate queue bound is a worst case, not an estimate.**
+  - Waiter *i* gets a slot within ⌊i/4⌋+1 rounds of at most 2 s each.
+  - With 1 s of margin out of the 8 s lease, that allows 3 rounds, so 12 waiters.
+  - I rejected an EWMA of connect time: the stall begins suddenly, so a queue admitted while connects took 2 ms would be far too long once they take 2 s.
+- **The bound counts only waiters, not slots in use.** The "+1 round" already covers the 4 connects in progress.
+- **Every send writes its wire mark before connecting**, after the gate grants a slot. The send goes ahead only if the guarded UPDATE matched.
+  - A crash between the mark and the connect over-counts `ambiguous_resend`.
+  - Nothing can under-count it: no byte goes out before the mark commits, and the unit test "no byte is sent before the wire mark has committed" holds the gate until the mark resolves.
+- **The mark is not an event_log row.** It is not a status change (I16), and the `lease_recovered` row now carries `reached_wire`.
+- **`lease_recovered` is still written for every recovery.** `ambiguous_resend` is written only for marked attempts.
+- **The migration marks rows already `in_flight` when it runs** (the reviewer's at-risk item). Code that wrote no mark may have sent them, so they must still count.
+- **The priority script measures latency in the database:** `COALESCE(sent_at, confirmed_at) − received_at`, per delivery. A callback that closes an `in_flight` row sets only `confirmed_at`, from the gateway's clock.
+- **Run-prefixed ids.** The script needs no clean database and measures only its own rows.
+- **Overtakes, two counts:**
+  - An earlier normal event reached the device after the fall.
+  - An earlier normal event had not reached the device when the fall did, including ones never sent.
+
+**Rejected:**
+- **Counting the lease from the gate grant instead of the claim** (the other WI-05 option). It would let rows wait unowned-in-practice at the gate for any length of time. Backpressure keeps them in the database, where the claim's priority order still applies.
+- **Shortening the 2 s connect timeout or raising the gate above 4** to get through the Docker stalls. CLAUDE.md forbids shorter timeouts, and the gate size is I18.
+- **A mark only on long gate waits** (my first version, `extend` flag). See Reviewer.
+- **Tuning anything after the Done-when miss.** The work item says record and stop.
+
+**Reviewer:**
+- **Pass 1: BLOCK.**
+  - **BROKEN I11.** The lease was restarted only after a gate wait over 500 ms. But the new mark write sits between the gate and the connect, and with a saturated pool it can take up to 2 s. That shortens the remaining lease below connect (2 s) + decision (4 s) + callback (0.2 s), so the sweeper could requeue a row whose 202 was still coming, which is a duplicate without a lost callback.
+  - **Fix:** `markOnWire` always restarts the lease from its own `now()`. The new integration test fails with the restart removed (mutation check).
+  - **At risk, now fixed:** pre-migration `in_flight` rows would have been under-counted. The migration now marks them.
+- **Pass 2: PASS WITH RISKS.** Nothing broken.
+  - **At risk:** the room bound is liveness, not safety. High-priority waiters can overtake a normal waiter indefinitely, and each round can include pool wait for the mark, so a normal waiter can still outlive its lease at the gate. Safety holds: the late mark matches nothing, and the recovery is unmarked, so no `ambiguous_resend`.
+  - It asked for `send_dropped` by priority in the next Docker run: 0 in the final baseline, so nothing to split. In the final priority run there were 15. That worker container was recreated when `MAX_IN_FLIGHT` changed back, so its logs, and with them the priority split, are lost.
+- **Its note, not taken:** `clock_timestamp()` instead of `now()` in the mark. Every current holder of that row lock changes status or attempts, so a mark after a lock wait matches nothing anyway.
+
+**Measured:** all rows in RESULTS.md, worker in Docker unless noted.
+- **Diagnosis, baseline at d9a43ca:**
+
+  | Run | connect_timeout | lease_recovered = ambiguous_resend | normal p95 | high p95 |
+  | --- | --- | --- | --- | --- |
+  | A: Docker | 122 | 752 | 53.0 s | 27.8 s |
+  | B: host | 0 | 0 | 10.4 s | 4.5 s |
+
+- **Baseline after the change**, default cap:
+
+  | Run | connect_timeout | lease_recovered / ambiguous_resend / send_dropped | normal p95 | high p95 |
+  | --- | --- | --- | --- | --- |
+  | C: pre-fix code | 208 | 0 / 0 / 0 | 94.2 s | 8.2 s |
+  | D: final code | 167 | 0 / 0 / 0 | 65.2 s | 9.5 s |
+
+  - The churn is gone.
+  - Normal p95 follows how much of the run Docker spent stalled: about 60 s in A, about 100 s in C. I have one run each, so I can't separate the change from that variance.
+- **Priority scenario, `MAX_IN_FLIGHT=50`:**
+  - **First run (pre-fix code): PASS.** High p95 4736 ms for other users and 4708 ms for flooded users. 0 recoveries.
+  - **Done-when run (final code): MISS.** High p95 **7546 ms** for other users and **7275 ms** for flooded users. Normal p95 397 s. Overtakes 100 of 100.
+    - 73 of 406 high deliveries took over 5 s. 26 of them hit a connect timeout.
+    - Their first claim came on average 1.8 s after notify (the rest: 0.44 s).
+    - Connect stalls covered about 35 s of the 52 s injection window.
+    - Recorded, target unchanged, as the work item says.
+- **Mutation checks**, each failing when the old behaviour is put back:
+  - FIFO gate → both priority tests fail
+  - loop ignoring `room()` → the backpressure test fails
+  - mark only on long waits → three send tests fail
+  - every recovery ambiguous → the wire test fails
+  - mark without lease restart → two integration tests fail
+
+**Unsure / follow-up:**
+- **The WI-06 target is missed on the final code**, 7.5 s and 7.3 s against 5 s, while the first run passed at 4.7 s. Both runs used the same design. The difference is how much of the injection window Docker Desktop's connect stalls covered.
+- **Why the slow falls waited.** During a stall the gate queue is full of normal waiters, so backpressure stops all claiming, falls included, until a slot frees, up to a 2 s round. The priority gate only helps once a fall is claimed. Options, for you to decide:
+  - reserve gate room for high priority (claim highs even at room 0, up to a small extra bound)
+  - fix the stall itself
+  - accept it as a local-Docker artefact
+- **The stall's cause is not fixed.**
+  - The evidence points at Docker Desktop on macOS. On Linux, `host-gateway` is a plain bridge, so the grader may never see it; that's an assumption, not tested.
+  - A timeboxed experiment would settle it: Docker Desktop host networking, or the host's IP instead of `host.docker.internal`.
+- **Normal p95 at baseline is 50–90 s in Docker against 10 s on the host.** The stall, not the design, sets it locally.
+- **`send_dropped` is still stdout only**, and the 15 in the Done-when run lost their logs when the container was recreated. A `send_dropped` event_log row would keep them.
+- **A worker still running old code against the new schema would send unmarked attempts.** Rebuild the API and worker together.
+- `EXPLAIN ANALYZE` of the claim with 10,000 queued rows is still open from WI-04. The priority run had 10,000+ queued rows and claims kept up, but I didn't capture a plan.
+
+**Me:**
