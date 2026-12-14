@@ -129,6 +129,13 @@ FAIL_5XX_RATE=0.3 DROP_RATE=0.1 make gateway
 
 Point eval at your own service with `make smoke SERVICE_URL=http://localhost:9090`.
 
+## Running locally
+
+Keep the app on the same side of Docker as the gateway; Docker Desktop's `host.docker.internal` forwarding stalls connects.
+
+- Gateway on the host (`make gateway`): `make service-host` runs the API and worker as Node processes, with Postgres in Docker. Pidfiles and logs go to `./run/`. `make kill-service-host` sends SIGKILL to both; `make restart-service-host` starts them again.
+- Gateway in Docker: `make service`.
+
 ## What we are explicitly **not** looking for
 
 - A 50-page architecture document.

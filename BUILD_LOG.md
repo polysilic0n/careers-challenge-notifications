@@ -444,3 +444,80 @@ markdown
 - **Per-device lanes** (spec "Next") are the main remaining latency lever for normal events. That's a design change for you to decide.
 
 **Me:**
+
+## WI-07: Verifier and RESULTS.md (slim) · 2026-12-13 · uncommitted (on 331b5f8)
+
+**Built:** `make verify SCENARIO=<name> [GATEWAY=…]` waits for the drain, joins our deliveries with the gateway's `/_stats`, prints the report and appends one RESULTS.md row. `make reset` now also truncates the five tables.
+- New: `verify/common.ts` (pool, drain wait, percentile and fmt moved from `verify/priority.ts`; new `fetchStats`), `verify/rate.ts`, `verify/verify.ts`, `test/verify-rate.test.ts`. Net change to code, Makefile and package.json: +185/−36 = 149 lines, under your 150.
+- `docs/work/WI-07-verifier.md` scope rewritten to match. `npm test`: 74 unit tests, still unit-only.
+
+**Decisions:**
+- **Our deliveries table is the list of submitted pairs** (your call: no `submit.py` patch). The cost: an event the API refused (non-2xx) is invisible to the verifier. `docs/spec.md`'s Verifier paragraph still describes the JSONL patch. It's frozen, so the spec and the work item now differ.
+- **Delivery rate:** pairs with a 202 ÷ our pairs, minus pairs that never got a 202 and whose token is in `expired_tokens`. A pair delivered before its token expired stays in both counts. The eval's figure uses `score()`'s formula (`eval/run.py:60-93`) on the drained `/_stats`, so it's higher than what run.py prints 5 s after the harness ends.
+- **"Expected" pairs without a 202:** the gateway statuses end in 410, or our status is `cancelled`. My first rule required "no attempts" for cancelled. Burst then flagged one pair as "other": it got a 500, then another event's 410 invalidated its token before the retry (`invalidated_at` 07:01:24.330, then `cancelled`), which is I13's cancel path. I widened the rule and re-verified burst on the same data. The reviewer agreed.
+- **Edited Teton's `reset` recipe** instead of adding a second target, since make warns about duplicate targets. The Makefile isn't in the I17 directories.
+- **Where the app ran** is detected (`docker compose ps --status running -q api`), not passed in. The scenario is passed in because burst and adversarial both submit 3000 events.
+- **Local date in the row** (`toLocaleDateString("sv")`). The first two rows came out as 2026-12-14 (UTC), and I fixed them by hand.
+
+**Rejected:**
+- The JSONL patch, the `/verify-run` skill, and ordering per user: out of scope, at your request.
+- Printing only the unexpected pairs without a 202: you asked for every pair. Each line is marked `!` if unexpected, and the summary counts both kinds.
+
+**Reviewer:** BLOCK, then PASS WITH RISKS.
+- **BLOCK: `TRUNCATE … RESTART IDENTITY` in `make reset`.** Outcome writes match by delivery id (`core/deliveries.ts:180-182` id only; `:196` id + attempts + in_flight). A worker still sending when a reset runs could, once ids restart, write its late outcome onto the next run's row with the same id. Attempts also restart at 1, so the failure guard matches too. The result: a dropped pair, a duplicate after a premature `retry_wait`, or a wrongly `expired` row. Only measured runs are affected, and only after a reset that didn't wait for the drain. **Fix:** dropped `RESTART IDENTITY`, so ids keep rising and stale writes match nothing. The gateway curl now runs first, so the gateway reset no longer depends on psql. All four runs below were reset after a drained `make verify`, so they weren't affected.
+- Also fixed: the row no longer claims "clean slate" (the verifier can't tell whether a reset ran), and the smoke and baseline rows now use the final "ending in 410 or cancelled" wording.
+- **Risks left:** latency mixes two clocks (measured below); the verifier reads every delivery, so a skipped `make reset` would mix runs into one report.
+
+**Measured:** `make reset && make <scenario> && make verify`, app in Docker (rebuilt from 331b5f8 first), RESULTS.md rows:
+
+| Scenario | Gateway | Dups | Our rate | Eval's figure, drained (printed by run.py) | No 202, all expected | Ordering | Falls overtaking | Latency p50/p95/p99, high · normal |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| smoke | defaults | 0 | 100% (340/340) | 98.55% (97.38%) | 7 | 0 | 7/12 | 16/20/6033 ms · 1576/9071/11922 ms |
+| baseline | defaults | 0 | 100% (3288/3288) | 97.54% (95.24%) | 399 | 0 | 74/97 | 1477/6619/10817 ms · 54232/93495/107141 ms |
+| burst | defaults | 0 | 100% (5128/5128) | 97.86% (95.47%) | 539 | 0 | 107/132 | 1555/5599/8832 ms · 65994/105552/132448 ms |
+| adversarial | `FAIL_5XX_RATE=0.3 DROP_RATE=0.1` | 0 | 100% (4404/4404) | 97.03% (87.35%) | 845 | 0 | 122/143 | 2703/28966/43236 ms · 96972/199908/224330 ms |
+
+- Adversarial gateway statuses: 202 ×4404, 503 ×961, 500 ×902, dropped ×693, 410 ×130.
+- Clock skew, Postgres container vs host: 26–57 ms over three reads, inside the 127–215 ms round trip. That's noise for normal latency, but the same size as smoke's high-priority p50.
+
+**Unsure / follow-up:**
+- **Normal-event latency is far over 5 s at baseline and above** (p95 93–200 s). These runs are in Docker, where the WI-06 diagnosis found Docker Desktop's connect stalls set the tail. A host run would separate the design from the stall. The "run app on host" step was dropped this session.
+- **No unit test covers the duplicate count or a pair that lowers our rate.** You asked to drop those rare cases from the fixture; only the scenario runs exercise them (0 each time).
+- **The verifier can't see events the API refused.** I didn't check the harness output for refused events in these runs.
+- The adversarial gateway I started is still running on :9000. Your default gateway (pid 33905) is stopped.
+
+**Me:**
+
+## Run app on host as an option · 2026-12-13 · uncommitted (on 331b5f8, with WI-07)
+
+**Built:** `make service-host` stops the api and worker containers (port 8080 is shared), starts Postgres with `--wait`, builds, then starts the API and the worker as background Node processes. Pidfiles and logs go to `./run/` (gitignored). `make kill-service-host` sends SIGKILL to both pids at once; `make restart-service-host` starts them again, with the worker waiting for the API's `/health` (the API runs migrations). Env: `DATABASE_URL` on `127.0.0.1:5433`, `GATEWAY_URL=http://localhost:9000`, the same `CALLBACK_URL`, `AUTO_PROVISION_DEVICES=true`. Docker targets unchanged. README section "Running locally": keep the app on the same side of Docker as the gateway.
+
+**Decisions:**
+- You asked for it after burst came out at 106 s (then 149 s on a re-run) in Docker. In that re-run, the 4 gate slots spent most of 30–150 s in 2 s connect timeouts (20 per 10 s, the ceiling), and throughput fell from ~140/s to ~5/s. The time went to waiting for a claim (p95 149 s), not to sending (p95 18 s).
+- I didn't write a pidfile check (whether the pid is still ours) before `kill -9`. These are local dev targets, and the pids are seconds old when used.
+
+**Rejected:**
+- Running the Postgres container in host networking too: not needed, the stall is only on the worker → gateway path (WI-06 diagnosis B).
+
+**Reviewer:** Not run. Makefile, README and .gitignore only; no service code changed.
+
+**Measured:** Check: `make service-host` → `/health` 200; `make kill-service-host` → both pids gone, `/health` 000; `make restart-service-host` → 200. Then `make reset && make <scenario> && make verify` for all four, app on host (RESULTS.md rows):
+
+| Scenario | Dups | Ordering | Our rate | Normal p50/p95/p99 | High p50/p95/p99 | Normal p95 in Docker (WI-07) |
+| --- | --- | --- | --- | --- | --- | --- |
+| smoke | 0 | 0 | 100% | 1405/9078/14068 ms | 21/24/24 ms | 9071 ms |
+| baseline | 0 | 0 | 100% | 783/**8509**/14559 ms | 17/1431/6025 ms | 93495 ms |
+| burst | 0 | 0 | 100% | 6943/**26065**/37025 ms | 8/3551/10475 ms | 105552, 149282 ms |
+| adversarial | 0 | 0 | 100% | 18522/**71761**/99653 ms | 19/11232/17500 ms | 199908 ms |
+
+- **0 connect timeouts in any host run** (Docker burst re-run: 268).
+- Burst on the host: submitted in 11.6 s, last delivery at 66 s. Normal: claim wait p50/p95 6.7/25.6 s, claim → sent 2.1/3.9 s. Throughput peaks at ~210 per second and then tapers off as fewer lanes still have work. Users have 10 events on average (max 21) and 1.9 devices per event. That is the per-user lane bound: each event waits for the previous one to finish on all of the user's devices.
+- Adversarial on the host: 698 `timeout` attempts (dropped requests: 5 s timeout + ≥1 s wait while the lane head blocks the lane), 0 connect timeouts. Normal claim wait p95 68.7 s, claim → sent p95 11.0 s.
+
+**Unsure / follow-up:**
+- **Normal events still miss 5 s on the host** at baseline (8.5 s), burst (26 s) and adversarial (72 s). The remaining cost is the per-user lane, not capacity. Per-device lanes (spec "Next") would cut it to one device's chain, but it's a design change for you to decide.
+- **Falls miss 5 s at p95 under adversarial** (11.2 s): a dropped fall costs the 5 s timeout plus the retry.
+- The host's Node is v26, not the containers' 22.
+- Correction to the WI-07 entry above: the gateway now on :9000 is a default `make gateway` I started in this session (background task), not the adversarial one. Your original (pid 33905) is still stopped.
+
+**Me:**

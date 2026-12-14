@@ -14,17 +14,15 @@
  * DRAIN_TIMEOUT_S (900).
  */
 import { setTimeout as sleep } from "node:timers/promises";
-import pg from "pg";
+import { fmt, percentile, pool as makePool, waitForDrain } from "./common.js";
 
 const env = process.env;
 const SERVICE_URL = env.SERVICE_URL ?? "http://localhost:8080";
-const DATABASE_URL = env.DATABASE_URL ?? "postgres://postgres:postgres@127.0.0.1:5433/postgres";
 const FLOOD_EVENTS = Number(env.FLOOD_EVENTS ?? 10_000);
 const FLOOD_USERS = Number(env.FLOOD_USERS ?? 50);
 const HIGH_PER_GROUP = Number(env.HIGH_PER_GROUP ?? 100);
 const HIGH_RATE = Number(env.HIGH_RATE ?? 4);
 const CONCURRENCY = Number(env.CONCURRENCY ?? 32);
-const DRAIN_TIMEOUT_S = Number(env.DRAIN_TIMEOUT_S ?? 900);
 const TARGET_MS = 5000;
 
 const run = `prio-${Date.now().toString(36)}`;
@@ -92,37 +90,8 @@ async function injectHighs(): Promise<void> {
   await Promise.all(pending);
 }
 
-const OPEN = "('queued','retry_wait','in_flight')";
-
-async function waitForDrain(pool: pg.Pool): Promise<number> {
-  const deadline = Date.now() + DRAIN_TIMEOUT_S * 1000;
-  let last = 0;
-  for (;;) {
-    const { rows } = await pool.query<{ open: number; open_high: number }>(
-      `SELECT count(*)::int AS open, count(*) FILTER (WHERE priority = 1)::int AS open_high
-       FROM deliveries WHERE event_id LIKE $1 AND status IN ${OPEN}`,
-      [`${run}-%`],
-    );
-    const { open, open_high } = rows[0]!;
-    if (open === 0) return 0;
-    if (Date.now() > deadline) return open;
-    if (Date.now() - last > 15_000) {
-      console.log(`  waiting: ${open} deliveries open (${open_high} high)`);
-      last = Date.now();
-    }
-    await sleep(1000);
-  }
-}
-
-function percentile(sorted: number[], p: number): number | null {
-  if (sorted.length === 0) return null;
-  return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)]!;
-}
-
-const fmt = (ms: number | null) => (ms === null ? "n/a" : `${Math.round(ms)} ms`);
-
 async function main(): Promise<void> {
-  const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+  const pool = makePool();
   console.log(`priority scenario: run ${run}`);
   console.log(
     `  flood ${FLOOD_EVENTS} normal events over ${FLOOD_USERS} users; ${HIGH_PER_GROUP} high for other users and ` +
@@ -132,7 +101,7 @@ async function main(): Promise<void> {
   const [floodMs] = await Promise.all([flood(), injectHighs()]);
   console.log(`  submitted in ${(floodMs / 1000).toFixed(1)} s (flood); highs done at ${((performance.now() - t0) / 1000).toFixed(1)} s`);
 
-  const stillOpen = await waitForDrain(pool);
+  const stillOpen = await waitForDrain(pool, `${run}-%`);
   console.log(`  drained at ${((performance.now() - t0) / 1000).toFixed(1)} s${stillOpen ? ` — TIMED OUT, ${stillOpen} open` : ""}`);
 
   const groupOf = `CASE WHEN e.event_id LIKE $2 THEN 'high_other' WHEN e.event_id LIKE $3 THEN 'high_flooded' ELSE 'normal_flood' END`;
