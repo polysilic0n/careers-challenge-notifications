@@ -521,3 +521,38 @@ markdown
 - Correction to the WI-07 entry above: the gateway now on :9000 is a default `make gateway` I started in this session (background task), not the adversarial one. Your original (pid 33905) is still stopped.
 
 **Me:**
+
+## WI-08: Observability (slim) · 2026-12-14 · uncommitted (on 6d9ae3a)
+
+**Built:** `api/observe.ts`, a router mounted in `api/main.ts`. `GET /events/:id` returns the event, its event-level log rows, and each delivery's row with its own timeline, in one JSON response; 404 if unknown, 503 on a database error. `GET /metrics` returns Prometheus text computed from Postgres per request: open deliveries by status and priority; gateway outcomes and latency p50/p95/p99 and connect p95 (last 5 min, from `attempt` rows); notify → sent p50/p95/p99 by priority; counters for six log kinds; `deliveries_stuck`; callbacks per 202. 149 new lines including `test-integration/observe.test.ts` (two tests). The WI doc's scope now matches.
+
+**Decisions:**
+- A separate router mounted after `createApp`, not new `AppDeps` members. That way the five unit tests that build `AppDeps` stay untouched and `npm test` stays unit-only.
+- Connect time is included: `attempt` rows already record `connect_ms` (`core/deliveries.ts:134`), measured from gate grant to socket connect.
+- Callbacks per 202 = `confirmed` rows ÷ `attempt` rows with outcome 202. Only confirming callbacks reach the database; duplicate and unknown ones are only logged (`api/app.ts`), so this is the closest database-only figure.
+- Counters are all-time `_total` over `event_log` (reset by `make reset`), not 5-minute windows. Prometheus counters handle resets, and `rate()` gives the window.
+- Every query is a single `pool.query`: no transaction and no checked-out client (I9). The three timeline reads are separate snapshots, which is acceptable for a debugging endpoint.
+- To fit under 150 lines I dropped the two raw-count families behind the callback ratio and selected `deliveries.*` instead of listing columns.
+- After the run, at your request: a blank line between metric families (the text format allows it) and values rounded to 3 decimals. Seconds are measured in whole ms anyway, and the rounding removes float noise like `0.006999999999999999`. Same line count.
+- Also at your request, after the run: every `# HELP` line is now the question its metric answers, and there's a new family, `notify_end_to_end_seconds{priority, outcome}`. It measures notify → the `event_log` row that finished the delivery (`confirmed` callback, `token_expired`, `cancelled`, `dead`), last 5 min. Each delivery has exactly one such row (I15), so nothing is counted twice. `sent` is left out because the callback is still pending. You accepted going over the budget: 157 new lines, not 149. On 4 demo events, confirmed end-to-end was about 0.2 s above notify → sent at each percentile (falls 2.53 s vs 2.31 s p50): the mock's callback delay. Reviewer not re-run: read-only SQL in `api/observe.ts`, nothing in ingest, claim, worker, callbacks, sweeper or schema.
+- Last, at your request: `api/observe.ts` reformatted for reading. Each metric is its own commented block, SQL is one clause per line, and the helpers are spelled out. No behaviour change: `/metrics` output was byte-identical before and after (diffed). The file went from 102 to 276 lines, so the line budget no longer describes it. 160 of those lines are layout and comments.
+
+**Rejected:**
+- New `AppDeps` functions: they would add stubs to five unit-test files.
+- An `event_log (kind, at)` index: a schema change for a scrape that takes 30 ms at smoke size.
+- Notify → `confirmed` latency and warning logs for stuck deliveries and a low callback ratio: out of the slim scope. The doc lists them.
+
+**Reviewer:** PASS WITH RISKS. No invariant broken (I1, I9, I14, I16, I17 hold; the router can't catch the callback route, which is registered and answered earlier). Risks it raised, and what I did:
+- notify → sent used only `sent_at`. A callback that confirms a row before the 202 write, or after a timeout, leaves `sent_at` NULL, so the slow cases dropped out and p95/p99 read low. **Fixed:** `COALESCE(sent_at, confirmed_at)` in both the window and the subtraction, as `verify/priority.ts:9` does. On this smoke run, 0 of 337 confirmed rows had a NULL `sent_at`, so it matters under adversarial, not here.
+- The six per-kind counts were six subquery scans of `event_log`. **Fixed:** one `LEFT JOIN … GROUP BY` pass.
+- Timeline order: `at` is the transaction's start time, so a transaction that waited on the lane lock can sort above one that committed first. **Fixed:** order by `id`.
+- Not fixed: `/metrics` still does several unindexed scans of `event_log` on the API's pool (10 clients), and overlapping scrapes on a large table could delay ingest. Other notes: `deliveries_stuck` counts every open row older than 60 s, including rows correctly waiting behind a slow lane head, so read it as "old open rows". The summaries have no `_sum`/`_count`.
+
+**Measured:** `make service-host`, `make reset`, `make smoke` (default gateway, app on host): duplicate_pairs 0, delivery_rate 97.73% (302/309). `curl /events/evt_019e379e427f` → high-priority event, `received` and `fanned_out`, two devices: one `503 → retry_scheduled → 202 → sent → confirmed`, one `202 → sent → confirmed`. `curl /events/evt_nope` → 404. `/metrics` (a few seconds after the scorecard; 7 rows were still open, so the queue hadn't fully drained): 202 ×333, 500 ×8, 503 ×8, 410 ×5, timeout ×3; gateway latency p50/p95/p99 1.85/3.79/3.99 s; connect p95 4 ms; notify → sent high 1.71/3.69/3.70 s, normal 3.37/9.85/14.18 s (after the COALESCE fix and a later window: normal 3.41/10.15/15.49 s); stuck 0; callbacks per 202 0.997. Row in RESULTS.md. `npm test` 74/74; integration suite 48/48 (including `observe.test.ts`) after the final fixes.
+
+**Unsure / follow-up:**
+- `/metrics` cost at burst or adversarial size is unmeasured; the `(kind, at)` index is the fix if it shows.
+- 410 attempts (5) exceed `token_expired` rows (4, later 6 as the queue drained). I didn't check whether any 410 write was not applied; the verifier would show it.
+- The host API and worker (pids in `run/`) and a default gateway on :9000 that I started are still running. I replaced the earlier host API and worker (pids 48328 and 48337) with `make kill-service-host`.
+
+**Me:**

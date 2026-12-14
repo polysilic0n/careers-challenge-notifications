@@ -7,6 +7,7 @@ import { ingest } from "../core/ingest.js";
 import { migrate } from "../core/migrate.js";
 import { createNotifier, NOTIFY_CHANNEL } from "../core/notifier.js";
 import { createApp } from "./app.js";
+import { observeRouter } from "./observe.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -38,6 +39,7 @@ async function main(): Promise<void> {
       return result;
     },
   });
+  app.use(observeRouter(pool)); // WI-08: GET /events/:id and GET /metrics
   const server = app.listen(config.port, () => log("info", "api listening", { port: config.port }));
 
   const shutdown = (signal: string) => {
